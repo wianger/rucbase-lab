@@ -68,7 +68,7 @@ class IxNodeHandle {
         rids = reinterpret_cast<Rid*>(keys + file_hdr->keys_size_);
     }
 
-    int get_size() const { return page_hdr->num_key; }
+    int get_size() { return page_hdr->num_key; }
 
     void set_size(int size) { page_hdr->num_key = size; }
 
@@ -230,4 +230,9 @@ class IxIndexHandle {
 
     // for index test
     Rid get_rid(const Iid& iid) const;
+
+    // Concurrency helpers (crabbing)
+    bool is_safe(IxNodeHandle* node, Operation op);
+    void release_txn_ancestors(Transaction* transaction, bool is_write);
+    void release_txn_latches(Transaction* transaction, bool is_write);
 };

@@ -23,10 +23,14 @@ class IxScan : public RecScan {
     Iid iid_;  // 初始为lower（用于遍历的指针）
     Iid end_;  // 初始为upper
     BufferPoolManager* bpm_;
+    // Latch-coupling state for range scan
+    mutable Page* cur_page_ = nullptr;  // pinned and read-latched leaf page corresponding to iid_.page_no
 
    public:
     IxScan(const IxIndexHandle* ih, const Iid& lower, const Iid& upper, BufferPoolManager* bpm)
         : ih_(ih), iid_(lower), end_(upper), bpm_(bpm) {}
+
+    ~IxScan() override;
 
     void next() override;
 
@@ -35,4 +39,8 @@ class IxScan : public RecScan {
     Rid rid() const override;
 
     const Iid& iid() const { return iid_; }
+
+   private:
+    void ensure_current_leaf_latched() const;
+    void release_current_leaf() const;
 };

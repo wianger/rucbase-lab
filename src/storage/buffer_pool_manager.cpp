@@ -49,8 +49,7 @@ void BufferPoolManager::update_page(Page* page, PageId new_page_id, frame_id_t n
         page->is_dirty_ = false;
     }
     page->pin_count_ = 0;
-    page_table_.erase(old_page_id);
-    page_table_[new_page_id] = new_frame_id;
+    // Caller is responsible for protecting page_table_ updates with shard locks
     page->id_ = new_page_id;
     disk_manager_->read_page(new_page_id.fd, new_page_id.page_no, page->data_, PAGE_SIZE);
 }
@@ -72,21 +71,58 @@ Page* BufferPoolManager::fetch_page(PageId page_id) {
     //  3.     调用disk_manager_的read_page读取目标页到frame
     //  4.     固定目标页，更新pin_count_
     //  5.     返回目标页
-    std::scoped_lock lock{latch_};
-    auto it = page_table_.find(page_id);
-    if (it != page_table_.end()) {
-        frame_id_t frame_id = it->second;
-        Page* page = &pages_[frame_id];
-        page->pin_count_++;
-        replacer_->pin(frame_id);
-        return page;
+    // Fast path: check hit under shard lock only
+    size_t shard = shard_index(page_id);
+    {
+        std::scoped_lock<std::mutex> s_lock{shard_latches_[shard]};
+        auto it = page_table_.find(page_id);
+        if (it != page_table_.end()) {
+            frame_id_t frame_id = it->second;
+            Page* page = &pages_[frame_id];
+            page->pin_count_++;
+            // replacer has its own latch
+            replacer_->pin(frame_id);
+            return page;
+        }
     }
+
+    // Miss path: select victim and update structures
     frame_id_t frame_id;
-    if (!find_victim_page(&frame_id)) return nullptr;
-    update_page(&pages_[frame_id], page_id, frame_id);
-    pages_[frame_id].pin_count_++;
+    {
+        std::scoped_lock<std::mutex> f_lock{free_latch_};
+        if (!find_victim_page(&frame_id)) return nullptr;
+    }
+    Page* frame = &pages_[frame_id];
+    PageId old_page_id = frame->get_page_id();
+    size_t shard_new = shard_index(page_id);
+    size_t shard_old = (old_page_id.page_no != INVALID_PAGE_ID) ? shard_index(old_page_id) : shard_new;
+    // Lock shards in ascending order to avoid deadlocks
+    std::mutex *first_mtx, *second_mtx;
+    if (shard_old <= shard_new) {
+        first_mtx = &shard_latches_[shard_old];
+        second_mtx = (shard_new == shard_old) ? nullptr : &shard_latches_[shard_new];
+    } else {
+        first_mtx = &shard_latches_[shard_new];
+        second_mtx = &shard_latches_[shard_old];
+    }
+    if (first_mtx && second_mtx) {
+        std::scoped_lock<std::mutex, std::mutex> both(*first_mtx, *second_mtx);
+        if (old_page_id.page_no != INVALID_PAGE_ID) {
+            page_table_.erase(old_page_id);
+        }
+        update_page(frame, page_id, frame_id);
+        page_table_[page_id] = frame_id;
+    } else {
+        std::scoped_lock<std::mutex> only(*first_mtx);
+        if (old_page_id.page_no != INVALID_PAGE_ID) {
+            page_table_.erase(old_page_id);
+        }
+        update_page(frame, page_id, frame_id);
+        page_table_[page_id] = frame_id;
+    }
+    frame->pin_count_++;
     replacer_->pin(frame_id);
-    return &pages_[frame_id];
+    return frame;
 }
 
 /**
@@ -105,7 +141,8 @@ bool BufferPoolManager::unpin_page(PageId page_id, bool is_dirty) {
     // 2.2 若pin_count_大于0，则pin_count_自减一
     // 2.2.1 若自减后等于0，则调用replacer_的Unpin
     // 3 根据参数is_dirty，更改P的is_dirty_
-    std::scoped_lock lock{latch_};
+    size_t shard = shard_index(page_id);
+    std::scoped_lock<std::mutex> s_lock{shard_latches_[shard]};
     auto it = page_table_.find(page_id);
     if (it == page_table_.end()) return false;
     frame_id_t frame_id = it->second;
@@ -129,7 +166,8 @@ bool BufferPoolManager::flush_page(PageId page_id) {
     // 1.1 目标页P没有被page_table_记录 ，返回false
     // 2. 无论P是否为脏都将其写回磁盘。
     // 3. 更新P的is_dirty_
-    std::scoped_lock lock{latch_};
+    size_t shard = shard_index(page_id);
+    std::scoped_lock<std::mutex> s_lock{shard_latches_[shard]};
     auto it = page_table_.find(page_id);
     if (it == page_table_.end()) return false;
     frame_id_t frame_id = it->second;
@@ -150,25 +188,56 @@ Page* BufferPoolManager::new_page(PageId* page_id) {
     // 3.   将frame的数据写回磁盘
     // 4.   固定frame，更新pin_count_
     // 5.   返回获得的page
-    std::scoped_lock lock{latch_};
+    // Select victim under free latch
     frame_id_t frame_id;
-    if (!find_victim_page(&frame_id)) return nullptr;
+    {
+        std::scoped_lock<std::mutex> f_lock{free_latch_};
+        if (!find_victim_page(&frame_id)) return nullptr;
+    }
+    // Allocate a new page_no on disk
     page_id_t new_page_no = disk_manager_->allocate_page(page_id->fd);
     PageId new_page_id{page_id->fd, new_page_no};
     Page* frame = &pages_[frame_id];
     PageId old_page_id = frame->get_page_id();
-    if (old_page_id.page_no != INVALID_PAGE_ID) {
-        if (frame->is_dirty_) {
-            disk_manager_->write_page(old_page_id.fd, old_page_id.page_no, frame->data_, PAGE_SIZE);
-            frame->is_dirty_ = false;
-        }
-        page_table_.erase(old_page_id);
+    size_t shard_new = shard_index(new_page_id);
+    size_t shard_old = (old_page_id.page_no != INVALID_PAGE_ID) ? shard_index(old_page_id) : shard_new;
+    std::mutex *first_mtx, *second_mtx;
+    if (shard_old <= shard_new) {
+        first_mtx = &shard_latches_[shard_old];
+        second_mtx = (shard_new == shard_old) ? nullptr : &shard_latches_[shard_new];
+    } else {
+        first_mtx = &shard_latches_[shard_new];
+        second_mtx = &shard_latches_[shard_old];
     }
-    frame->pin_count_ = 1;
-    frame->id_ = new_page_id;
-    frame->reset_memory();
-    frame->is_dirty_ = false;
-    page_table_[new_page_id] = frame_id;
+    if (first_mtx && second_mtx) {
+        std::scoped_lock<std::mutex, std::mutex> both(*first_mtx, *second_mtx);
+        if (old_page_id.page_no != INVALID_PAGE_ID) {
+            if (frame->is_dirty_) {
+                disk_manager_->write_page(old_page_id.fd, old_page_id.page_no, frame->data_, PAGE_SIZE);
+                frame->is_dirty_ = false;
+            }
+            page_table_.erase(old_page_id);
+        }
+        frame->pin_count_ = 1;
+        frame->id_ = new_page_id;
+        frame->reset_memory();
+        frame->is_dirty_ = false;
+        page_table_[new_page_id] = frame_id;
+    } else {
+        std::scoped_lock<std::mutex> only(*first_mtx);
+        if (old_page_id.page_no != INVALID_PAGE_ID) {
+            if (frame->is_dirty_) {
+                disk_manager_->write_page(old_page_id.fd, old_page_id.page_no, frame->data_, PAGE_SIZE);
+                frame->is_dirty_ = false;
+            }
+            page_table_.erase(old_page_id);
+        }
+        frame->pin_count_ = 1;
+        frame->id_ = new_page_id;
+        frame->reset_memory();
+        frame->is_dirty_ = false;
+        page_table_[new_page_id] = frame_id;
+    }
     replacer_->pin(frame_id);
     *page_id = new_page_id;
     return frame;
@@ -183,7 +252,8 @@ bool BufferPoolManager::delete_page(PageId page_id) {
     // 1.   在page_table_中查找目标页，若不存在返回true
     // 2.   若目标页的pin_count不为0，则返回false
     // 3.   将目标页数据写回磁盘，从页表中删除目标页，重置其元数据，将其加入free_list_，返回true
-    std::scoped_lock lock{latch_};
+    size_t shard = shard_index(page_id);
+    std::scoped_lock<std::mutex> s_lock{shard_latches_[shard]};
     auto it = page_table_.find(page_id);
     if (it == page_table_.end()) return true;
     frame_id_t frame_id = it->second;
@@ -196,7 +266,10 @@ bool BufferPoolManager::delete_page(PageId page_id) {
     page_table_.erase(page_id);
     page->id_.page_no = INVALID_PAGE_ID;
     page->pin_count_ = 0;
-    free_list_.push_back(frame_id);
+    {
+        std::scoped_lock<std::mutex> f_lock{free_latch_};
+        free_list_.push_back(frame_id);
+    }
     return true;
 }
 
@@ -205,13 +278,17 @@ bool BufferPoolManager::delete_page(PageId page_id) {
  * @param {int} fd 文件句柄
  */
 void BufferPoolManager::flush_all_pages(int fd) {
-    std::scoped_lock lock{latch_};
+    // Lock all shards in a fixed order to snapshot safely
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(kShardCount);
+    for (size_t i = 0; i < kShardCount; ++i) {
+        locks.emplace_back(shard_latches_[i]);
+    }
     for (auto& entry : page_table_) {
         const PageId& pid = entry.first;
         if (pid.fd != fd) continue;
         frame_id_t frame_id = entry.second;
         Page* page = &pages_[frame_id];
-        // write the whole page to disk and clear dirty flag
         disk_manager_->write_page(pid.fd, pid.page_no, page->data_, PAGE_SIZE);
         page->is_dirty_ = false;
     }

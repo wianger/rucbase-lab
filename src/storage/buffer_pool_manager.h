@@ -12,6 +12,7 @@ See the Mulan PSL v2 for more details. */
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <array>
 #include <cassert>
 #include <list>
 #include <unordered_map>
@@ -23,6 +24,7 @@ See the Mulan PSL v2 for more details. */
 #include "replacer/lru_replacer.h"
 #include "replacer/replacer.h"
 
+
 class BufferPoolManager {
    private:
     size_t pool_size_;  // buffer_pool中可容纳页面的个数，即帧的个数
@@ -32,13 +34,20 @@ class BufferPoolManager {
     std::list<frame_id_t> free_list_;  // 空闲帧编号的链表
     DiskManager* disk_manager_;
     Replacer* replacer_;  // buffer_pool的置换策略，当前赛题中为LRU置换策略
-    std::mutex latch_;    // 用于共享数据结构的并发控制
+    // Sharded synchronization
+    static constexpr size_t kShardCount = 64;              // power of two for fast masking
+    std::array<std::mutex, kShardCount> shard_latches_{};  // protect per-bucket page_table_ + page pin counters
+    std::mutex free_latch_;                                // protects free_list_ and victim selection path
+
+    inline size_t shard_index(const PageId& pid) const { return std::hash<PageId>{}(pid) & (kShardCount - 1); }
 
    public:
     BufferPoolManager(size_t pool_size, DiskManager* disk_manager)
         : pool_size_(pool_size), disk_manager_(disk_manager) {
         // 为buffer pool分配一块连续的内存空间
         pages_ = new Page[pool_size_];
+        // Pre-reserve page_table buckets to avoid rehash during runtime
+        page_table_.reserve(pool_size_ * 2);
         // 可以被Replacer改变
         if (REPLACER_TYPE.compare("LRU"))
             replacer_ = new LRUReplacer(pool_size_);
