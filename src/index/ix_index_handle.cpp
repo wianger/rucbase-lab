@@ -242,7 +242,7 @@ std::pair<IxNodeHandle*, bool> IxIndexHandle::find_leaf_page(const char* key, Op
         cpage->w_latch();
         if (transaction) transaction->append_index_latch_page_set(cpage);
 
-        if (is_safe(child, operation)) {
+        if (is_safe(child, operation, key)) {
             // Release all ancestors once child is safe
             release_txn_ancestors(transaction, /*is_write=*/true);
             if (root_is_latched) {
@@ -704,13 +704,20 @@ Iid IxIndexHandle::upper_bound(const char* key) {
 }
 
 // Concurrency helpers (crabbing)
-bool IxIndexHandle::is_safe(IxNodeHandle* node, Operation op) {
+bool IxIndexHandle::is_safe(IxNodeHandle* node, Operation op, const char* key) {
     if (op == Operation::INSERT) {
-        return node->get_size() + 1 < node->get_max_size();
-    }
-    if (op == Operation::DELETE) {
+        if (node->get_size() + 1 >= node->get_max_size()) return false;
+        if (node->get_size() == 0 ||
+            ix_compare(key, node->get_key(0), file_hdr_->col_types_, file_hdr_->col_lens_) < 0) {
+            return false;
+        }
+    } else if (op == Operation::DELETE) {
         int min_size = node->is_root_page() ? 2 : node->get_min_size();
-        return node->get_size() - 1 >= min_size;
+        if (node->get_size() - 1 < min_size) return false;
+        if (node->get_size() > 0 &&
+            ix_compare(key, node->get_key(0), file_hdr_->col_types_, file_hdr_->col_lens_) == 0) {
+            return false;
+        }
     }
     return true;
 }

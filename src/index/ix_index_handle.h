@@ -232,7 +232,7 @@ class IxIndexHandle {
     Rid get_rid(const Iid& iid) const;
 
     // Concurrency helpers (crabbing)
-    bool is_safe(IxNodeHandle* node, Operation op);
+    bool is_safe(IxNodeHandle* node, Operation op, const char* key);
     void release_txn_ancestors(Transaction* transaction, bool is_write);
     void release_txn_latches(Transaction* transaction, bool is_write);
 };
