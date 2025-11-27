@@ -23,11 +23,8 @@ int IxNodeHandle::lower_bound(const char* target) const {
     int l = 0, r = n;  // [l, r)
     if (!binary_search) {
         // linear scan
-        for (int i = 0; i < n; i++) {
-            if (ix_compare(get_key(i), target, file_hdr->col_types_, file_hdr->col_lens_) >= 0) {
-                return i;
-            }
-        }
+        for (int i = 0; i < n; i++)
+            if (ix_compare(get_key(i), target, file_hdr->col_types_, file_hdr->col_lens_) >= 0) return i;
         return n;
     }
     while (l < r) {
@@ -52,11 +49,8 @@ int IxNodeHandle::upper_bound(const char* target) const {
     // 注意：为了内部结点查找方便，upper_bound最小返回1
     int l = 1, r = n;  // [l, r)
     if (!binary_search) {
-        for (int i = 1; i < n; i++) {
-            if (ix_compare(get_key(i), target, file_hdr->col_types_, file_hdr->col_lens_) > 0) {
-                return i;
-            }
-        }
+        for (int i = 1; i < n; i++)
+            if (ix_compare(get_key(i), target, file_hdr->col_types_, file_hdr->col_lens_) > 0) return i;
         return n;
     }
     while (l < r) {
@@ -137,9 +131,8 @@ void IxNodeHandle::insert_pairs(int pos, const char* key, const Rid* rid, int n)
  */
 int IxNodeHandle::insert(const char* key, const Rid& value) {
     int pos = lower_bound(key);
-    if (pos < get_size() && ix_compare(get_key(pos), key, file_hdr->col_types_, file_hdr->col_lens_) == 0) {
+    if (pos < get_size() && ix_compare(get_key(pos), key, file_hdr->col_types_, file_hdr->col_lens_) == 0)
         return get_size();
-    }
     insert_pair(pos, key, value);
     return get_size();
 }
@@ -169,9 +162,8 @@ void IxNodeHandle::erase_pair(int pos) {
  */
 int IxNodeHandle::remove(const char* key) {
     int pos = lower_bound(key);
-    if (pos < get_size() && ix_compare(get_key(pos), key, file_hdr->col_types_, file_hdr->col_lens_) == 0) {
+    if (pos < get_size() && ix_compare(get_key(pos), key, file_hdr->col_types_, file_hdr->col_lens_) == 0)
         erase_pair(pos);
-    }
     return get_size();
 }
 
@@ -201,9 +193,7 @@ IxIndexHandle::IxIndexHandle(DiskManager* disk_manager, BufferPoolManager* buffe
  */
 std::pair<IxNodeHandle*, bool> IxIndexHandle::find_leaf_page(const char* key, Operation operation,
                                                              Transaction* transaction, bool find_first) {
-    if (is_empty()) {
-        return std::make_pair(nullptr, false);
-    }
+    if (is_empty()) return std::make_pair(nullptr, false);
 
     // FIND path: shared-latch down the path; release parent as we go
     if (operation == Operation::FIND) {
@@ -271,9 +261,7 @@ bool IxIndexHandle::get_value(const char* key, std::vector<Rid>* result, Transac
     if (leaf == nullptr) return false;
     Rid* val_ptr = nullptr;
     bool ok = leaf->leaf_lookup(key, &val_ptr);
-    if (ok) {
-        result->push_back(*val_ptr);
-    }
+    if (ok) result->push_back(*val_ptr);
     // release shared latch on leaf
     leaf->page->r_unlatch();
     buffer_pool_manager_->unpin_page(leaf->get_page_id(), false);
@@ -314,14 +302,10 @@ IxNodeHandle* IxIndexHandle::split(IxNodeHandle* node) {
             buffer_pool_manager_->unpin_page(next->get_page_id(), true);
         }
         node->set_next_leaf(new_node->get_page_no());
-        if (file_hdr_->last_leaf_ == node->get_page_no()) {
-            file_hdr_->last_leaf_ = new_node->get_page_no();
-        }
+        if (file_hdr_->last_leaf_ == node->get_page_no()) file_hdr_->last_leaf_ = new_node->get_page_no();
     } else {
         // update children's parent pointer for new node
-        for (int i = 0; i < new_node->get_size(); i++) {
-            maintain_child(new_node, i);
-        }
+        for (int i = 0; i < new_node->get_size(); i++) maintain_child(new_node, i);
     }
     return new_node;
 }
@@ -537,9 +521,7 @@ void IxIndexHandle::redistribute(IxNodeHandle* neighbor_node, IxNodeHandle* node
         node->insert_pair(0, neighbor_node->get_key(move_pos), *neighbor_node->get_rid(move_pos));
         neighbor_node->erase_pair(move_pos);
         // if internal, update moved child's parent
-        if (!node->is_leaf_page()) {
-            maintain_child(node, 0);
-        }
+        if (!node->is_leaf_page()) maintain_child(node, 0);
         // update parent key for node position
         parent->set_key(index, node->get_key(0));
     } else {
@@ -547,9 +529,7 @@ void IxIndexHandle::redistribute(IxNodeHandle* neighbor_node, IxNodeHandle* node
         // move first from neighbor to end of node
         node->insert_pair(node->get_size(), neighbor_node->get_key(0), *neighbor_node->get_rid(0));
         neighbor_node->erase_pair(0);
-        if (!node->is_leaf_page()) {
-            maintain_child(node, node->get_size() - 1);
-        }
+        if (!node->is_leaf_page()) maintain_child(node, node->get_size() - 1);
         // update parent's key for neighbor (neighbor index = 1)
         parent->set_key(1, neighbor_node->get_key(0));
     }
@@ -585,21 +565,14 @@ bool IxIndexHandle::coalesce(IxNodeHandle** neighbor_node, IxNodeHandle** node, 
     // move all from right into left
     int left_old = left->get_size();
     left->insert_pairs(left_old, right->get_key(0), right->get_rid(0), right->get_size());
-    if (!left->is_leaf_page()) {
-        for (int i = left_old; i < left->get_size(); i++) {
-            maintain_child(left, i);
-        }
-    }
+    if (!left->is_leaf_page())
+        for (int i = left_old; i < left->get_size(); i++) maintain_child(left, i);
     // adjust leaf links if needed
     if (left->is_leaf_page()) {
         // stitch out right
-        if (right->get_page_no() == file_hdr_->last_leaf_) {
-            file_hdr_->last_leaf_ = left->get_page_no();
-        }
+        if (right->get_page_no() == file_hdr_->last_leaf_) file_hdr_->last_leaf_ = left->get_page_no();
         // update links
-        if (right->get_prev_leaf() == left->get_page_no()) {
-            left->set_next_leaf(right->get_next_leaf());
-        }
+        if (right->get_prev_leaf() == left->get_page_no()) left->set_next_leaf(right->get_next_leaf());
         if (right->get_next_leaf() != IX_NO_PAGE) {
             IxNodeHandle* next = fetch_node(right->get_next_leaf());
             next->set_prev_leaf(left->get_page_no());
@@ -617,11 +590,10 @@ bool IxIndexHandle::coalesce(IxNodeHandle** neighbor_node, IxNodeHandle** node, 
 
     // parent may underflow
     bool parent_deleted = false;
-    if ((*parent)->is_root_page()) {
+    if ((*parent)->is_root_page())
         parent_deleted = adjust_root(*parent);
-    } else if ((*parent)->get_size() < (*parent)->get_min_size()) {
+    else if ((*parent)->get_size() < (*parent)->get_min_size())
         parent_deleted = coalesce_or_redistribute(*parent, transaction, root_is_latched);
-    }
     return parent_deleted;
 }
 
@@ -636,9 +608,7 @@ bool IxIndexHandle::coalesce(IxNodeHandle** neighbor_node, IxNodeHandle** node, 
  */
 Rid IxIndexHandle::get_rid(const Iid& iid) const {
     IxNodeHandle* node = fetch_node(iid.page_no);
-    if (iid.slot_no >= node->get_size()) {
-        throw IndexEntryNotFoundError();
-    }
+    if (iid.slot_no >= node->get_size()) throw IndexEntryNotFoundError();
     buffer_pool_manager_->unpin_page(node->get_page_id(), false);  // unpin it!
     return *node->get_rid(iid.slot_no);
 }
@@ -784,7 +754,6 @@ Iid IxIndexHandle::leaf_begin() const {
 IxNodeHandle* IxIndexHandle::fetch_node(int page_no) const {
     Page* page = buffer_pool_manager_->fetch_page(PageId{fd_, page_no});
     IxNodeHandle* node = new IxNodeHandle(file_hdr_, page);
-
     return node;
 }
 
