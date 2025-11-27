@@ -401,7 +401,8 @@ page_id_t IxIndexHandle::insert_entry(const char* key, const Rid& value, Transac
     int old_size = leaf->get_size();
     int new_size = leaf->insert(key, value);
     bool inserted = new_size != old_size;
-    if (inserted && new_size > 0 && leaf->lower_bound(leaf->get_key(0)) == 0) {
+    if (inserted && new_size > 0 &&
+        ix_compare(key, leaf->get_key(0), file_hdr_->col_types_, file_hdr_->col_lens_) == 0) {
         // if first key changed (inserting at pos 0), propagate up
         maintain_parent(leaf);
     }
@@ -410,11 +411,6 @@ page_id_t IxIndexHandle::insert_entry(const char* key, const Rid& value, Transac
         // insert new_leaf info into parent
         insert_into_parent(leaf, new_leaf->get_key(0), new_leaf, transaction);
         buffer_pool_manager_->unpin_page(new_leaf->get_page_id(), true);
-    }
-    // update last leaf pointer if needed
-    if (file_hdr_->last_leaf_ == leaf->get_page_no()) {
-        // last leaf may remain same unless split updated inside split()
-        // nothing extra here
     }
     page_id_t ret = leaf->get_page_no();
     // Release all write latches held by this transaction
@@ -691,11 +687,7 @@ Iid IxIndexHandle::upper_bound(const char* key) {
     int pos = leaf->upper_bound(key);
     int page_no = leaf->get_page_no();
     if (pos == leaf->get_size()) {
-        if (page_no == file_hdr_->last_leaf_) {
-            leaf->page->r_unlatch();
-            buffer_pool_manager_->unpin_page(leaf->get_page_id(), false);
-            return leaf_end();
-        } else {
+        if (page_no != file_hdr_->last_leaf_) {
             page_no = leaf->get_next_leaf();
             leaf->page->r_unlatch();
             buffer_pool_manager_->unpin_page(leaf->get_page_id(), false);
