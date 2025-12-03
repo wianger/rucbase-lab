@@ -18,7 +18,7 @@ See the Mulan PSL v2 for more details. */
  * @brief 初始化file_handle和rid
  * @param file_handle
  */
-RmScan::RmScan(const RmFileHandle *file_handle) : file_handle_(file_handle), rid_{RM_FIRST_RECORD_PAGE, RM_NO_PAGE} {
+RmScan::RmScan(const RmFileHandle* file_handle) : file_handle_(file_handle), rid_{RM_FIRST_RECORD_PAGE, RM_NO_PAGE} {
     // TODO:
     // 初始化file_handle和rid（指向第一个存放了记录的位置）
     next();
@@ -30,17 +30,13 @@ RmScan::RmScan(const RmFileHandle *file_handle) : file_handle_(file_handle), rid
 void RmScan::next() {
     // TODO:
     // 找到文件中下一个存放了记录的非空闲位置，用rid_来指向这个位置
-    const auto &file_hdr = file_handle_->file_hdr_;
+    if (is_end()) return;
 
+    const auto& file_hdr = file_handle_->file_hdr_;
     int start_page;
     int start_slot;
     start_page = rid_.page_no;
     start_slot = rid_.slot_no;
-
-    if (start_page < RM_FIRST_RECORD_PAGE) {
-        start_page = RM_FIRST_RECORD_PAGE;
-        start_slot = -1;
-    }
 
     for (int page_no = start_page; page_no < file_hdr.num_pages; ++page_no) {
         auto page_handle = file_handle_->fetch_page_handle(page_no);
