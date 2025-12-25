@@ -24,6 +24,9 @@ See the Mulan PSL v2 for more details. */
  * @return {unique_ptr<RmRecord>} rid对应的记录对象指针
  */
 std::unique_ptr<RmRecord> RmFileHandle::get_record(const Rid& rid, Context* context) const {
+    // 2PL：读需要加行级共享锁
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr)
+        context->lock_mgr_->lock_shared_on_record(context->txn_, rid, fd_);
     // TODO:
     // 1. 获取指定记录所在的page handle
     // 2. 初始化一个指向RmRecord的指针（赋值其内部的data和size）
@@ -76,6 +79,9 @@ void RmFileHandle::insert_record(const Rid& rid, char* buf) {
  * @param {Context*} context
  */
 void RmFileHandle::delete_record(const Rid& rid, Context* context) {
+    // 2PL：写需要加行级排他锁
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr)
+        context->lock_mgr_->lock_exclusive_on_record(context->txn_, rid, fd_);
     // TODO:
     // 1. 获取指定记录所在的page handle
     // 2. 更新page_handle.page_hdr中的数据结构
@@ -94,6 +100,9 @@ void RmFileHandle::delete_record(const Rid& rid, Context* context) {
  * @param {Context*} context
  */
 void RmFileHandle::update_record(const Rid& rid, char* buf, Context* context) {
+    // 2PL：写需要加行级排他锁
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr)
+        context->lock_mgr_->lock_exclusive_on_record(context->txn_, rid, fd_);
     // TODO:
     // 1. 获取指定记录所在的page handle
     // 2. 更新记录

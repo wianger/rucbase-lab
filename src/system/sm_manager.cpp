@@ -241,6 +241,27 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
     }
     tab.indexes.push_back(imeta);
     flush_meta();
+
+    // 打开并缓存索引句柄（后续 DML 需要立即使用）
+    auto ix_name = ix_manager_->get_index_name(tab_name, index_cols);
+    ihs_.emplace(ix_name, ix_manager_->open_index(tab_name, index_cols));
+
+    // 为已存在的数据构建索引
+    auto fh = fhs_.at(tab_name).get();
+    RmScan scan(fh);
+    while (!scan.is_end()) {
+        Rid rid = scan.rid();
+        auto rec = fh->get_record(rid, nullptr);
+        std::vector<char> key(imeta.col_tot_len);
+        int off = 0;
+        for (size_t i = 0; i < imeta.col_num; ++i) {
+            memcpy(key.data() + off, rec->data + imeta.cols[i].offset, imeta.cols[i].len);
+            off += imeta.cols[i].len;
+        }
+        // 传入事务指针以便索引并发代码能正确记录/释放页闩（否则 transaction==nullptr 时会出现闩锁泄露并触发 std::system_error: Resource deadlock avoided）
+        ihs_.at(ix_name)->insert_entry(key.data(), rid, (context ? context->txn_ : nullptr));
+        scan.next();
+    }
 }
 
 /**

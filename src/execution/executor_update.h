@@ -13,6 +13,7 @@ See the Mulan PSL v2 for more details. */
 #include "execution_manager.h"
 #include "executor_abstract.h"
 #include "index/ix.h"
+#include "record/rm_defs.h"
 #include "system/sm.h"
 
 class UpdateExecutor : public AbstractExecutor {
@@ -47,19 +48,30 @@ class UpdateExecutor : public AbstractExecutor {
             if (set_clause.lhs.tab_name.empty()) set_clause.lhs.tab_name = tab_name_;
     }
     std::unique_ptr<RmRecord> Next() override {
+        // 表级意向写锁
+        if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+            context_->lock_mgr_->lock_IX_on_table(context_->txn_, fh_->GetFd());
+        }
+
         for (const auto& rid : rids_) {
             auto rec = fh_->get_record(rid, context_);
+
+            // 维护 write_set（用于 abort 回滚）：记录 update 前的旧值
+            if (context_ != nullptr && context_->txn_ != nullptr) {
+                context_->txn_->append_write_record(new WriteRecord(WType::UPDATE_TUPLE, tab_name_, rid, *rec));
+            }
+
             for (auto& index : tab_.indexes) {
                 if (is_index_affected(index)) {
                     auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols))
                                   .get();
-                    char* key = new char[index.col_tot_len];
+                    std::vector<char> key(index.col_tot_len);
                     int offset = 0;
                     for (size_t i = 0; i < index.col_num; ++i) {
-                        memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                        memcpy(key.data() + offset, rec->data + index.cols[i].offset, index.cols[i].len);
                         offset += index.cols[i].len;
                     }
-                    ih->delete_entry(key, context_->txn_);
+                    ih->delete_entry(key.data(), context_->txn_);
                 }
             }
             for (auto& set_clause : set_clauses_) {
@@ -75,13 +87,24 @@ class UpdateExecutor : public AbstractExecutor {
                 if (is_index_affected(index)) {
                     auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols))
                                   .get();
-                    char* key = new char[index.col_tot_len];
+                    std::vector<char> key(index.col_tot_len);
                     int offset = 0;
                     for (size_t i = 0; i < index.col_num; ++i) {
-                        memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
+                        memcpy(key.data() + offset, rec->data + index.cols[i].offset, index.cols[i].len);
                         offset += index.cols[i].len;
                     }
-                    ih->insert_entry(key, rid, context_->txn_);
+                    // 间隙锁：插入新索引键前，锁住后继记录（或 supremum）
+                    if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+                        Iid succ_iid = ih->lower_bound(key.data());
+                        Iid end = ih->leaf_end();
+                        Rid succ{RM_NO_PAGE, RM_NO_PAGE};
+                        if (succ_iid != end) {
+                            IxScan succ_scan(ih, succ_iid, end, sm_manager_->get_bpm());
+                            succ = succ_scan.rid();
+                        }
+                        context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, succ, fh_->GetFd());
+                    }
+                    ih->insert_entry(key.data(), rid, context_->txn_);
                 }
             }
         }

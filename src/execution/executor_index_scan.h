@@ -14,6 +14,7 @@ See the Mulan PSL v2 for more details. */
 #include "execution_manager.h"
 #include "executor_abstract.h"
 #include "index/ix.h"
+#include "record/rm_defs.h"
 #include "system/sm.h"
 
 class IndexScanExecutor : public AbstractExecutor {
@@ -33,6 +34,41 @@ class IndexScanExecutor : public AbstractExecutor {
     std::unique_ptr<RecScan> scan_;
 
     SmManager* sm_manager_;
+
+    bool is_end_iid(const Iid& iid, const Iid& end) const { return iid == end; }
+
+    // 对 index scan 的结果进一步做谓词过滤，找到当前位置开始第一个满足条件的 tuple
+    void checkCondition() {
+        while (scan_ != nullptr && !scan_->is_end()) {
+            Rid curr_rid = scan_->rid();
+            std::unique_ptr<RmRecord> record = fh_->get_record(curr_rid, context_);
+            bool satisfy = true;
+            for (const auto& cond : fed_conds_) {
+                if (!cond.eval_conds(record->data, cols_)) {
+                    satisfy = false;
+                    break;
+                }
+            }
+            if (satisfy) {
+                rid_ = curr_rid;
+                return;
+            }
+            scan_->next();
+        }
+        rid_ = Rid{RM_NO_PAGE, RM_NO_PAGE};
+    }
+
+    // 通过“锁住上界的后继记录”来实现 next-key/gap lock，避免范围插入导致幻读
+    void lock_upper_gap(const Iid& upper, IxIndexHandle* ih) {
+        if (context_ == nullptr || context_->txn_ == nullptr || context_->lock_mgr_ == nullptr) return;
+        Rid succ{RM_NO_PAGE, RM_NO_PAGE};
+        Iid end = ih->leaf_end();
+        if (upper != end) {
+            IxScan succ_scan(ih, upper, end, sm_manager_->get_bpm());
+            succ = succ_scan.rid();
+        }
+        context_->lock_mgr_->lock_shared_on_record(context_->txn_, succ, fh_->GetFd());
+    }
 
    public:
     IndexScanExecutor(SmManager* sm_manager, std::string tab_name, std::vector<Condition> conds,
@@ -64,11 +100,150 @@ class IndexScanExecutor : public AbstractExecutor {
         fed_conds_ = conds_;
     }
 
-    void beginTuple() override {}
+    std::string getType() override { return "IndexScan"; }
 
-    void nextTuple() override {}
+    size_t tupleLen() const override { return len_; }
 
-    std::unique_ptr<RmRecord> Next() override { return nullptr; }
+    const std::vector<ColMeta>& cols() const override { return cols_; }
+
+    bool is_end() const override { return scan_ == nullptr || scan_->is_end(); }
+
+    ColMeta get_col_offset(const TabCol& target) override {
+        assert(target.tab_name == tab_name_);
+        return *get_col(cols_, target);
+    }
+
+    void beginTuple() override {
+        // 表级意向读锁
+        if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+            context_->lock_mgr_->lock_IS_on_table(context_->txn_, fh_->GetFd());
+        }
+
+        auto ih =
+            sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index_meta_.cols)).get();
+
+        Iid lower = ih->leaf_begin();
+        Iid upper = ih->leaf_end();
+
+        // 目前实验/测试主要覆盖：单列索引范围查询 & 多列索引全等值查询
+        if (index_meta_.col_num == 1) {
+            const std::string& col_name = index_meta_.cols[0].name;
+            bool has_eq = false;
+            Value eq_val;
+
+            bool has_lower = false, lower_inclusive = false;
+            Value lower_val;
+            bool has_upper = false, upper_inclusive = false;
+            Value upper_val;
+
+            for (auto& cond : fed_conds_) {
+                if (!cond.is_rhs_val) continue;
+                if (cond.lhs_col.tab_name != tab_name_ || cond.lhs_col.col_name != col_name) continue;
+                if (cond.op == OP_EQ) {
+                    has_eq = true;
+                    eq_val = cond.rhs_val;
+                    break;
+                } else if (cond.op == OP_GT || cond.op == OP_GE) {
+                    if (!has_lower) {
+                        has_lower = true;
+                        lower_val = cond.rhs_val;
+                        lower_inclusive = (cond.op == OP_GE);
+                    } else {
+                        // choose tighter lower bound (max)
+                        if (cond.rhs_val > lower_val || (cond.rhs_val == lower_val && cond.op == OP_GE)) {
+                            lower_val = cond.rhs_val;
+                            lower_inclusive = (cond.op == OP_GE);
+                        }
+                    }
+                } else if (cond.op == OP_LT || cond.op == OP_LE) {
+                    if (!has_upper) {
+                        has_upper = true;
+                        upper_val = cond.rhs_val;
+                        upper_inclusive = (cond.op == OP_LE);
+                    } else {
+                        // choose tighter upper bound (min)
+                        if (cond.rhs_val < upper_val || (cond.rhs_val == upper_val && cond.op == OP_LT)) {
+                            upper_val = cond.rhs_val;
+                            upper_inclusive = (cond.op == OP_LE);
+                        }
+                    }
+                }
+            }
+
+            auto make_key = [&](Value& v) {
+                if (v.raw == nullptr) v.init_raw(index_meta_.cols[0].len);
+                std::vector<char> key(index_meta_.col_tot_len);
+                memcpy(key.data(), v.raw->data, index_meta_.col_tot_len);
+                return key;
+            };
+
+            if (has_eq) {
+                auto key = make_key(eq_val);
+                lower = ih->lower_bound(key.data());
+                upper = ih->upper_bound(key.data());
+            } else {
+                if (has_lower) {
+                    auto key = make_key(lower_val);
+                    lower = lower_inclusive ? ih->lower_bound(key.data()) : ih->upper_bound(key.data());
+                }
+                if (has_upper) {
+                    auto key = make_key(upper_val);
+                    upper = upper_inclusive ? ih->upper_bound(key.data()) : ih->lower_bound(key.data());
+                }
+            }
+        } else {
+            // 多列索引：仅支持全等值匹配（按索引列顺序拼 key）
+            bool all_eq = true;
+            std::vector<Value> vals(index_meta_.col_num);
+            for (size_t i = 0; i < index_meta_.col_num; ++i) {
+                bool found = false;
+                for (auto& cond : fed_conds_) {
+                    if (!cond.is_rhs_val) continue;
+                    if (cond.op != OP_EQ) continue;
+                    if (cond.lhs_col.tab_name != tab_name_ || cond.lhs_col.col_name != index_meta_.cols[i].name)
+                        continue;
+                    vals[i] = cond.rhs_val;
+                    found = true;
+                    break;
+                }
+                if (!found) {
+                    all_eq = false;
+                    break;
+                }
+            }
+            if (all_eq) {
+                std::vector<char> key(index_meta_.col_tot_len);
+                int off = 0;
+                for (size_t i = 0; i < index_meta_.col_num; ++i) {
+                    if (vals[i].raw == nullptr) vals[i].init_raw(index_meta_.cols[i].len);
+                    memcpy(key.data() + off, vals[i].raw->data, index_meta_.cols[i].len);
+                    off += index_meta_.cols[i].len;
+                }
+                lower = ih->lower_bound(key.data());
+                upper = ih->upper_bound(key.data());
+            }
+        }
+
+        // 间隙锁：锁住扫描上界的后继记录（或 supremum）
+        lock_upper_gap(upper, ih);
+
+        scan_ = std::make_unique<IxScan>(ih, lower, upper, sm_manager_->get_bpm());
+        checkCondition();
+    }
+
+    void nextTuple() override {
+        if (scan_ == nullptr || scan_->is_end()) {
+            rid_ = Rid{RM_NO_PAGE, RM_NO_PAGE};
+            return;
+        }
+        scan_->next();
+        checkCondition();
+    }
+
+    std::unique_ptr<RmRecord> Next() override {
+        if (is_end()) return nullptr;
+        return fh_->get_record(rid_, context_);
+    }
 
     Rid& rid() override { return rid_; }
 };
