@@ -744,6 +744,76 @@ Iid IxIndexHandle::leaf_begin() const {
     return iid;
 }
 
+bool IxIndexHandle::get_key(const Iid& iid, std::string* key) const {
+    if (key == nullptr) return false;
+    if (iid.page_no == IX_NO_PAGE) return false;
+
+    Page* page = buffer_pool_manager_->fetch_page(PageId{fd_, iid.page_no});
+    if (page == nullptr) throw InternalError("Failed to fetch index page");
+    page->r_latch();
+    IxNodeHandle node(file_hdr_, page);
+    bool ok = false;
+    if (node.is_leaf_page() && iid.slot_no >= 0 && iid.slot_no < node.get_size()) {
+        key->assign(node.get_key(iid.slot_no), node.get_key(iid.slot_no) + file_hdr_->col_tot_len_);
+        ok = true;
+    }
+    page->r_unlatch();
+    buffer_pool_manager_->unpin_page(page->get_page_id(), false);
+    return ok;
+}
+
+bool IxIndexHandle::get_prev_key(const Iid& iid, std::string* key) const {
+    if (key == nullptr) return false;
+    if (iid.page_no == IX_NO_PAGE) return false;
+
+    Page* page = buffer_pool_manager_->fetch_page(PageId{fd_, iid.page_no});
+    if (page == nullptr) throw InternalError("Failed to fetch index page");
+    page->r_latch();
+    IxNodeHandle node(file_hdr_, page);
+    bool ok = false;
+
+    if (!node.is_leaf_page()) {
+        page->r_unlatch();
+        buffer_pool_manager_->unpin_page(page->get_page_id(), false);
+        return false;
+    }
+
+    // If iid points within current leaf (or end position in this leaf), predecessor may be in this leaf.
+    if (node.get_size() > 0) {
+        if (iid.slot_no > 0 && iid.slot_no <= node.get_size()) {
+            int prev_slot = std::min(iid.slot_no - 1, node.get_size() - 1);
+            key->assign(node.get_key(prev_slot), node.get_key(prev_slot) + file_hdr_->col_tot_len_);
+            ok = true;
+        } else if (iid.slot_no == node.get_size()) {
+            // end position in this leaf
+            int prev_slot = node.get_size() - 1;
+            key->assign(node.get_key(prev_slot), node.get_key(prev_slot) + file_hdr_->col_tot_len_);
+            ok = true;
+        }
+    }
+
+    // If no predecessor in this leaf, try previous leaf
+    page_id_t prev_leaf = node.get_prev_leaf();
+    page->r_unlatch();
+    buffer_pool_manager_->unpin_page(page->get_page_id(), false);
+
+    if (ok) return true;
+    if (prev_leaf == IX_NO_PAGE || prev_leaf == IX_LEAF_HEADER_PAGE) return false;
+
+    Page* ppage = buffer_pool_manager_->fetch_page(PageId{fd_, prev_leaf});
+    if (ppage == nullptr) throw InternalError("Failed to fetch index page");
+    ppage->r_latch();
+    IxNodeHandle pnode(file_hdr_, ppage);
+    if (pnode.is_leaf_page() && pnode.get_size() > 0) {
+        int prev_slot = pnode.get_size() - 1;
+        key->assign(pnode.get_key(prev_slot), pnode.get_key(prev_slot) + file_hdr_->col_tot_len_);
+        ok = true;
+    }
+    ppage->r_unlatch();
+    buffer_pool_manager_->unpin_page(ppage->get_page_id(), false);
+    return ok;
+}
+
 /**
  * @brief 获取一个指定结点
  *

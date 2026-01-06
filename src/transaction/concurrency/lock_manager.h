@@ -17,8 +17,9 @@ See the Mulan PSL v2 for more details. */
 static const std::string GroupLockModeStr[10] = {"NON_LOCK", "IS", "IX", "S", "X", "SIX"};
 
 class LockManager {
+public:
     /* 加锁类型，包括共享锁、排他锁、意向共享锁、意向排他锁、SIX（意向排他锁+共享锁） */
-    enum class LockMode { SHARED, EXLUCSIVE, INTENTION_SHARED, INTENTION_EXCLUSIVE, S_IX };
+    enum class LockMode { SHARED, EXLUCSIVE, INTENTION_SHARED, INTENTION_EXCLUSIVE, S_IX, GAP_SHARED, INSERT_INTENTION };
 
     /* 用于标识加锁队列中排他性最强的锁类型，例如加锁队列中有SHARED和EXLUSIVE两个加锁操作，则该队列的锁模式为X */
     enum class GroupLockMode { NON_LOCK, IS, IX, S, X, SIX};
@@ -61,7 +62,15 @@ public:
 
     bool unlock(Transaction* txn, LockDataId lock_data_id);
 
+    // Release all locks held by a transaction (best-effort, used by TransactionManager on commit/abort)
+    bool unlock_all(Transaction* txn);
+
+    // Gap locks (next-key locking)
+    bool lock_shared_on_gap(Transaction* txn, const LockDataId& gap_id);
+    bool lock_insert_intention_on_gap(Transaction* txn, const LockDataId& gap_id);
+
 private:
+    bool lock_impl(Transaction* txn, const LockDataId& lock_data_id, LockMode lock_mode);
     std::mutex latch_;      // 用于锁表的并发
     std::unordered_map<LockDataId, LockRequestQueue> lock_table_;   // 全局锁表
 };

@@ -208,6 +208,13 @@ class IxIndexHandle {
 
     Iid leaf_begin() const;
 
+    // Helpers for range / next-key locking
+    int get_fd() const { return fd_; }
+    int key_size() const { return file_hdr_->col_tot_len_; }
+    bool get_key(const Iid& iid, std::string* key) const;
+    // Get predecessor key of iid position (iid can be end position). Return false if -inf.
+    bool get_prev_key(const Iid& iid, std::string* key) const;
+
    private:
     // 辅助函数
     void update_root_page_no(page_id_t root) { file_hdr_->root_page_ = root; }

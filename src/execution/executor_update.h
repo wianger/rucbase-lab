@@ -48,7 +48,19 @@ class UpdateExecutor : public AbstractExecutor {
     }
     std::unique_ptr<RmRecord> Next() override {
         for (const auto& rid : rids_) {
+            // 2PL: acquire IX(table) + X(record) before making any changes (including index)
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+                context_->lock_mgr_->lock_IX_on_table(context_->txn_, fh_->GetFd());
+                context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, fh_->GetFd());
+            }
+
             auto rec = fh_->get_record(rid, context_);
+
+            // Append write record before applying update, for rollback
+            if (context_ != nullptr && context_->txn_ != nullptr) {
+                context_->txn_->append_write_record(new WriteRecord(WType::UPDATE_TUPLE, tab_name_, rid, *rec));
+            }
+
             for (auto& index : tab_.indexes) {
                 if (is_index_affected(index)) {
                     auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols))
@@ -60,6 +72,7 @@ class UpdateExecutor : public AbstractExecutor {
                         offset += index.cols[i].len;
                     }
                     ih->delete_entry(key, context_->txn_);
+                    delete[] key;
                 }
             }
             for (auto& set_clause : set_clauses_) {
@@ -75,6 +88,26 @@ class UpdateExecutor : public AbstractExecutor {
                 if (is_index_affected(index)) {
                     auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols))
                                   .get();
+                    // next-key locking: insert intention on new key's gap
+                    if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+                        std::string ikey;
+                        ikey.resize(index.col_tot_len);
+                        int koffset = 0;
+                        for (int i = 0; i < index.col_num; ++i) {
+                            memcpy(ikey.data() + koffset, rec->data + index.cols[i].offset, index.cols[i].len);
+                            koffset += index.cols[i].len;
+                        }
+                        Iid pos = ih->lower_bound(ikey.data());
+                        std::string right_key;
+                        bool right_inf = !ih->get_key(pos, &right_key);
+                        std::string left_key;
+                        bool left_inf = !ih->get_prev_key(pos, &left_key);
+                        LockDataId gap_id(ih->get_fd(), left_inf ? std::string() : left_key,
+                                          right_inf ? std::string() : right_key, left_inf, right_inf,
+                                          LockDataType::GAP);
+                        context_->lock_mgr_->lock_insert_intention_on_gap(context_->txn_, gap_id);
+                    }
+
                     char* key = new char[index.col_tot_len];
                     int offset = 0;
                     for (size_t i = 0; i < index.col_num; ++i) {
@@ -82,6 +115,7 @@ class UpdateExecutor : public AbstractExecutor {
                         offset += index.cols[i].len;
                     }
                     ih->insert_entry(key, rid, context_->txn_);
+                    delete[] key;
                 }
             }
         }
