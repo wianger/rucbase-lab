@@ -175,6 +175,17 @@ class IxIndexHandle {
    public:
     IxIndexHandle(DiskManager* disk_manager, BufferPoolManager* buffer_pool_manager, int fd);
 
+    // Expose underlying fd for lock manager (gap locks are indexed by index fd).
+    int GetFd() const { return fd_; }
+
+    /**
+     * @brief Build a stable "right boundary key" identifier for the gap that is immediately before the given iid.
+     * If iid points to a concrete key (slot_no < size), returns that key bytes.
+     * If iid points to the end of a leaf, returns the first key of next leaf; if this is the last leaf, returns a
+     * supremum sentinel.
+     */
+    std::string get_gap_key(const Iid& iid) const;
+
     // for search
     bool get_value(const char* key, std::vector<Rid>* result, Transaction* transaction);
 

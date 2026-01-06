@@ -14,8 +14,8 @@ See the Mulan PSL v2 for more details. */
 #include "execution_manager.h"
 #include "executor_abstract.h"
 #include "index/ix.h"
+#include "record/rm_defs.h"
 #include "system/sm.h"
-#include "transaction/txn_defs.h"
 
 class IndexScanExecutor : public AbstractExecutor {
    private:
@@ -31,52 +31,24 @@ class IndexScanExecutor : public AbstractExecutor {
     IndexMeta index_meta_;                      // index scan涉及到的索引元数据
 
     Rid rid_;
-    std::unique_ptr<RecScan> scan_;
+    std::unique_ptr<IxScan> scan_;
 
     SmManager* sm_manager_;
-    IxIndexHandle* ih_{nullptr};
+    IxIndexHandle* ih_ = nullptr;
+    Iid end_iid_{.page_no = IX_NO_PAGE, .slot_no = 0};
 
-    // next-key locking state (InnoDB-style gap locks)
-    Iid range_end_{.page_no = IX_NO_PAGE, .slot_no = 0};
-    bool next_key_enabled_{false};
-    bool final_gap_locked_{false};
-    std::string prev_key_;
-    bool prev_left_inf_{true};
-
-    void lock_final_gap() {
-        if (!next_key_enabled_ || final_gap_locked_ || context_ == nullptr || context_->txn_ == nullptr ||
-            context_->lock_mgr_ == nullptr || ih_ == nullptr) {
-            return;
-        }
-        std::string end_key;
-        bool right_inf = !ih_->get_key(range_end_, &end_key);
-        std::string right_key = right_inf ? std::string() : end_key;
-        LockDataId gap_id(ih_->get_fd(), prev_key_, right_key, prev_left_inf_, right_inf, LockDataType::GAP);
-        context_->lock_mgr_->lock_shared_on_gap(context_->txn_, gap_id);
-        final_gap_locked_ = true;
-    }
-
+    /**
+     * @brief 从当前位置开始检查，找到第一个满足谓词条件的元组
+     */
     void checkCondition() {
         while (scan_ != nullptr && !scan_->is_end()) {
-            // Lock the gap preceding the current index record (next-key locking)
-            if (next_key_enabled_ && context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr &&
-                ih_ != nullptr) {
-                auto* ix_scan = dynamic_cast<IxScan*>(scan_.get());
-                if (ix_scan != nullptr) {
-                    const Iid& iid = ix_scan->iid();
-                    std::string cur_key;
-                    if (ih_->get_key(iid, &cur_key)) {
-                        LockDataId gap_id(ih_->get_fd(), prev_key_, cur_key, prev_left_inf_, /*right_inf=*/false,
-                                          LockDataType::GAP);
-                        context_->lock_mgr_->lock_shared_on_gap(context_->txn_, gap_id);
-                        prev_key_ = std::move(cur_key);
-                        prev_left_inf_ = false;
-                    }
-                }
+            // Next-key: lock gap before the current index key.
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr && ih_ != nullptr) {
+                std::string gap_key = ih_->get_gap_key(scan_->iid());
+                context_->lock_mgr_->lock_shared_on_gap(context_->txn_, ih_->GetFd(), gap_key);
             }
-
             Rid curr_rid = scan_->rid();
-            auto record = fh_->get_record(curr_rid, context_);
+            std::unique_ptr<RmRecord> record = fh_->get_record(curr_rid, context_);
             bool satisfy = true;
             for (const auto& cond : fed_conds_) {
                 if (!cond.eval_conds(record->data, cols_)) {
@@ -90,8 +62,6 @@ class IndexScanExecutor : public AbstractExecutor {
             }
             scan_->next();
         }
-        // Scan range finished, lock the final gap to cover inserts into the tail boundary.
-        lock_final_gap();
         rid_ = Rid{RM_NO_PAGE, RM_NO_PAGE};
     }
 
@@ -131,7 +101,7 @@ class IndexScanExecutor : public AbstractExecutor {
 
     const std::vector<ColMeta>& cols() const override { return cols_; }
 
-    bool is_end() const override { return rid_ == Rid{RM_NO_PAGE, RM_NO_PAGE}; }
+    bool is_end() const override { return scan_ == nullptr || scan_->is_end(); }
 
     ColMeta get_col_offset(const TabCol& target) override {
         assert(target.tab_name == tab_name_);
@@ -139,154 +109,107 @@ class IndexScanExecutor : public AbstractExecutor {
     }
 
     void beginTuple() override {
-        // Ensure index handle exists
-        auto ix_mgr = sm_manager_->get_ix_manager();
-        auto index_name = ix_mgr->get_index_name(tab_name_, index_meta_.cols);
-        ih_ = sm_manager_->ihs_.at(index_name).get();
+        ih_ = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index_meta_.cols)).get();
 
-        // Build equality key if all index columns are matched by OP_EQ value predicates
-        bool full_eq = true;
-        std::string key;
-        key.resize(index_meta_.col_tot_len);
-        int key_off = 0;
-        for (int i = 0; i < index_meta_.col_num; ++i) {
-            const auto& col = index_meta_.cols[i];
-            bool found = false;
-            for (auto& cond : conds_) {
-                if (!cond.is_rhs_val) continue;
-                if (cond.op != OP_EQ) continue;
-                if (cond.lhs_col.tab_name != tab_name_) continue;
-                if (cond.lhs_col.col_name != col.name) continue;
-                if (cond.rhs_val.raw == nullptr) {
-                    cond.rhs_val.init_raw(col.len);
-                }
-                memcpy(key.data() + key_off, cond.rhs_val.raw->data, col.len);
-                key_off += col.len;
-                found = true;
-                break;
-            }
-            if (!found) {
-                full_eq = false;
-                break;
-            }
-        }
+        Iid begin_iid{.page_no = IX_NO_PAGE, .slot_no = 0};
+        Iid end_iid{.page_no = IX_NO_PAGE, .slot_no = 0};
 
-        BufferPoolManager* bpm = sm_manager_->get_bpm();
-        Iid lower, upper;
-
-        if (full_eq) {
-            lower = ih_->lower_bound(key.data());
-            upper = ih_->upper_bound(key.data());
+        if (conds_.empty()) {
+            begin_iid = ih_->leaf_begin();
+            end_iid = ih_->leaf_end();
         } else if (index_meta_.col_num == 1) {
-            // Single-column range scan support
+            // Single-column index: support range bounds.
             const auto& col = index_meta_.cols[0];
-            bool has_eq = false;
-            Value eq_val;
 
-            bool has_lower = false;
-            Value lower_val;
-            bool lower_inclusive = false;
+            bool has_low = false, low_inclusive = true;
+            Value low_val;
+            bool has_high = false, high_inclusive = true;
+            Value high_val;
 
-            bool has_upper = false;
-            Value upper_val;
-            bool upper_inclusive = false;
-
-            for (auto& cond : conds_) {
-                if (!cond.is_rhs_val) continue;
-                if (cond.lhs_col.tab_name != tab_name_) continue;
-                if (cond.lhs_col.col_name != col.name) continue;
-
-                if (cond.rhs_val.raw == nullptr) {
-                    cond.rhs_val.init_raw(col.len);
-                }
-
-                if (cond.op == OP_EQ) {
-                    has_eq = true;
-                    eq_val = cond.rhs_val;
-                    break;
-                }
-                if (cond.op == OP_GT || cond.op == OP_GE) {
-                    bool inclusive = (cond.op == OP_GE);
-                    if (!has_lower || cond.rhs_val > lower_val ||
-                        (cond.rhs_val == lower_val && (!inclusive && lower_inclusive))) {
-                        lower_val = cond.rhs_val;
-                        lower_inclusive = inclusive;
-                        has_lower = true;
+            for (const auto& c : conds_) {
+                if (!c.is_rhs_val) continue;
+                if (c.lhs_col.col_name != col.name) continue;
+                if (c.op == OP_EQ) {
+                    has_low = has_high = true;
+                    low_inclusive = high_inclusive = true;
+                    low_val = c.rhs_val;
+                    high_val = c.rhs_val;
+                } else if (c.op == OP_GT || c.op == OP_GE) {
+                    if (!has_low || low_val < c.rhs_val || (low_val == c.rhs_val && low_inclusive && c.op == OP_GT)) {
+                        has_low = true;
+                        low_val = c.rhs_val;
+                        low_inclusive = (c.op == OP_GE);
                     }
-                }
-                if (cond.op == OP_LT || cond.op == OP_LE) {
-                    bool inclusive = (cond.op == OP_LE);
-                    if (!has_upper || cond.rhs_val < upper_val ||
-                        (cond.rhs_val == upper_val && (!inclusive && upper_inclusive))) {
-                        upper_val = cond.rhs_val;
-                        upper_inclusive = inclusive;
-                        has_upper = true;
+                } else if (c.op == OP_LT || c.op == OP_LE) {
+                    if (!has_high || c.rhs_val < high_val ||
+                        (c.rhs_val == high_val && high_inclusive && c.op == OP_LT)) {
+                        has_high = true;
+                        high_val = c.rhs_val;
+                        high_inclusive = (c.op == OP_LE);
                     }
                 }
             }
 
-            if (has_eq) {
-                std::string eq_key(eq_val.raw->data, eq_val.raw->data + col.len);
-                lower = ih_->lower_bound(eq_key.data());
-                upper = ih_->upper_bound(eq_key.data());
+            if (!has_low) {
+                begin_iid = ih_->leaf_begin();
             } else {
-                if (has_lower) {
-                    std::string lb_key(lower_val.raw->data, lower_val.raw->data + col.len);
-                    lower = lower_inclusive ? ih_->lower_bound(lb_key.data()) : ih_->upper_bound(lb_key.data());
-                } else {
-                    lower = ih_->leaf_begin();
-                }
+                if (low_val.raw == nullptr) low_val.init_raw(col.len);
+                begin_iid = low_inclusive ? ih_->lower_bound(low_val.raw->data) : ih_->upper_bound(low_val.raw->data);
+            }
 
-                if (has_upper) {
-                    std::string ub_key(upper_val.raw->data, upper_val.raw->data + col.len);
-                    upper = upper_inclusive ? ih_->upper_bound(ub_key.data()) : ih_->lower_bound(ub_key.data());
-                } else {
-                    upper = ih_->leaf_end();
-                }
+            if (!has_high) {
+                end_iid = ih_->leaf_end();
+            } else {
+                if (high_val.raw == nullptr) high_val.init_raw(col.len);
+                end_iid = high_inclusive ? ih_->upper_bound(high_val.raw->data) : ih_->lower_bound(high_val.raw->data);
             }
         } else {
-            // Fallback: full index scan (stable order by index)
-            lower = ih_->leaf_begin();
-            upper = ih_->leaf_end();
-        }
-
-        scan_ = std::make_unique<IxScan>(ih_, lower, upper, bpm);
-
-        // Initialize next-key locking state
-        next_key_enabled_ = (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr);
-        final_gap_locked_ = false;
-        prev_key_.clear();
-        prev_left_inf_ = true;
-        range_end_ = upper;
-        if (next_key_enabled_ && ih_ != nullptr) {
-            std::string prev;
-            if (ih_->get_prev_key(lower, &prev)) {
-                prev_key_ = std::move(prev);
-                prev_left_inf_ = false;
+            // Composite index: exact-match key (planner guarantees equality on all index cols).
+            std::unique_ptr<char[]> key = std::make_unique<char[]>(index_meta_.col_tot_len);
+            int offset = 0;
+            bool ok = true;
+            for (int i = 0; i < index_meta_.col_num; ++i) {
+                const auto& col = index_meta_.cols[i];
+                auto it = std::find_if(conds_.begin(), conds_.end(), [&](const Condition& c) {
+                    return c.is_rhs_val && c.op == OP_EQ && c.lhs_col.col_name == col.name;
+                });
+                if (it == conds_.end()) {
+                    ok = false;
+                    break;
+                }
+                Value v = it->rhs_val;
+                if (v.raw == nullptr) v.init_raw(col.len);
+                memcpy(key.get() + offset, v.raw->data, col.len);
+                offset += col.len;
+            }
+            if (!ok) {
+                begin_iid = ih_->leaf_begin();
+                end_iid = ih_->leaf_end();
             } else {
-                prev_key_.clear();
-                prev_left_inf_ = true;
-            }
-            // Empty scan range: lock the single gap immediately.
-            if (lower == upper) {
-                lock_final_gap();
+                begin_iid = ih_->lower_bound(key.get());
+                end_iid = ih_->upper_bound(key.get());
             }
         }
 
+        // Next-key: lock the "upper fence" gap before end_iid, even if scan range is empty.
+        end_iid_ = end_iid;
+        if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr && ih_ != nullptr) {
+            std::string fence_gap_key = ih_->get_gap_key(end_iid_);
+            context_->lock_mgr_->lock_shared_on_gap(context_->txn_, ih_->GetFd(), fence_gap_key);
+        }
+
+        scan_ = std::make_unique<IxScan>(ih_, begin_iid, end_iid_, sm_manager_->get_bpm());
         checkCondition();
     }
 
     void nextTuple() override {
-        if (scan_ == nullptr || scan_->is_end()) {
-            rid_ = Rid{RM_NO_PAGE, RM_NO_PAGE};
-            return;
-        }
+        if (scan_ == nullptr || scan_->is_end()) return;
         scan_->next();
         checkCondition();
     }
 
     std::unique_ptr<RmRecord> Next() override {
-        if (is_end()) return nullptr;
+        if (scan_ == nullptr || scan_->is_end()) return nullptr;
         return fh_->get_record(rid_, context_);
     }
 

@@ -59,11 +59,10 @@ public:
         }
         auto *res = it->second;
         lock.unlock();
-        if (res == nullptr) {
-            return nullptr;
-        }
-        // Each client connection is handled by a dedicated thread. A transaction should be accessed by its own thread.
+        if (res == nullptr) return nullptr;
+        // Each client connection is handled by one thread; this guards against cross-thread misuse.
         assert(res->get_thread_id() == std::this_thread::get_id());
+
         return res;
     }
 

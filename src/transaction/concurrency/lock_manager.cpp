@@ -13,152 +13,198 @@ See the Mulan PSL v2 for more details. */
 namespace {
 
 using LockMode = LockManager::LockMode;
+using GroupLockMode = LockManager::GroupLockMode;
+using LockRequestQueue = LockManager::LockRequestQueue;
 
-inline bool is_record_lock_mode(LockMode mode) {
-    return mode == LockMode::SHARED || mode == LockMode::EXLUCSIVE;
-}
+inline bool is_compatible_table(LockMode granted, LockMode requested) {
+    // Standard multigranularity compatibility matrix for {IS, IX, S, SIX, X}.
+    auto to_group = [](LockMode m) -> GroupLockMode {
+        switch (m) {
+            case LockMode::INTENTION_SHARED:
+                return GroupLockMode::IS;
+            case LockMode::INTENTION_EXCLUSIVE:
+                return GroupLockMode::IX;
+            case LockMode::SHARED:
+                return GroupLockMode::S;
+            case LockMode::S_IX:
+                return GroupLockMode::SIX;
+            case LockMode::EXLUCSIVE:
+                return GroupLockMode::X;
+            default:
+                return GroupLockMode::NON_LOCK;
+        }
+    };
+    const auto g = to_group(granted);
+    const auto r = to_group(requested);
 
-inline bool is_table_lock_mode(LockMode mode) {
-    return mode == LockMode::SHARED || mode == LockMode::EXLUCSIVE || mode == LockMode::INTENTION_SHARED ||
-           mode == LockMode::INTENTION_EXCLUSIVE || mode == LockMode::S_IX;
-}
+    if (g == GroupLockMode::NON_LOCK || r == GroupLockMode::NON_LOCK) return true;
 
-inline bool is_gap_lock_mode(LockMode mode) {
-    return mode == LockMode::GAP_SHARED || mode == LockMode::INSERT_INTENTION;
-}
-
-inline bool compatible_record(LockMode req, LockMode held) {
-    // Record locks: S compatible with S; X conflicts with any.
-    if (!is_record_lock_mode(req) || !is_record_lock_mode(held)) return false;
-    if (req == LockMode::SHARED && held == LockMode::SHARED) return true;
-    return false;
-}
-
-inline bool compatible_gap(LockMode req, LockMode held) {
-    // InnoDB-style: gap shared locks conflict with insert intention; insert intention locks are compatible with each other.
-    if (!is_gap_lock_mode(req) || !is_gap_lock_mode(held)) return false;
-    if (req == LockMode::GAP_SHARED && held == LockMode::GAP_SHARED) return true;
-    if (req == LockMode::INSERT_INTENTION && held == LockMode::INSERT_INTENTION) return true;
-    return false;
-}
-
-inline bool compatible_table(LockMode req, LockMode held) {
-    // Multi-granularity table locks (IS/IX/S/SIX/X), standard compatibility matrix:
-    //      IS   IX   S   SIX   X
-    // IS    Y    Y   Y    Y    N
-    // IX    Y    Y   N    N    N
-    // S     Y    N   Y    N    N
-    // SIX   Y    N   N    N    N
-    // X     N    N   N    N    N
-    if (!is_table_lock_mode(req) || !is_table_lock_mode(held)) return false;
-    if (req == LockMode::EXLUCSIVE || held == LockMode::EXLUCSIVE) return false;
-
-    if (req == LockMode::INTENTION_SHARED) {
-        // IS is compatible with everything except X (handled above)
-        return true;
-    }
-    if (req == LockMode::INTENTION_EXCLUSIVE) {
-        return held == LockMode::INTENTION_SHARED || held == LockMode::INTENTION_EXCLUSIVE;
-    }
-    if (req == LockMode::SHARED) {
-        return held == LockMode::INTENTION_SHARED || held == LockMode::SHARED;
-    }
-    if (req == LockMode::S_IX) {
-        return held == LockMode::INTENTION_SHARED;
-    }
-    return false;
-}
-
-inline bool compatible(LockDataType type, LockMode req, LockMode held) {
-    if (type == LockDataType::RECORD) return compatible_record(req, held);
-    if (type == LockDataType::TABLE) return compatible_table(req, held);
-    if (type == LockDataType::GAP) return compatible_gap(req, held);
-    return false;
-}
-
-inline bool sufficient_record(LockMode held, LockMode req) {
-    if (held == LockMode::EXLUCSIVE) return true;
-    return held == req;
-}
-
-inline bool sufficient_table(LockMode held, LockMode req) {
-    if (held == LockMode::EXLUCSIVE) return true;
-    if (held == req) return true;
-    switch (req) {
-        case LockMode::INTENTION_SHARED:
-            return true;  // any table lock implies IS
-        case LockMode::INTENTION_EXCLUSIVE:
-            return held == LockMode::INTENTION_EXCLUSIVE || held == LockMode::S_IX;
-        case LockMode::SHARED:
-            return held == LockMode::SHARED || held == LockMode::S_IX;
-        case LockMode::S_IX:
-            return held == LockMode::S_IX;
-        case LockMode::EXLUCSIVE:
-            return held == LockMode::EXLUCSIVE;
+    switch (g) {
+        case GroupLockMode::IS:
+            return r != GroupLockMode::X;
+        case GroupLockMode::IX:
+            return (r == GroupLockMode::IS || r == GroupLockMode::IX);
+        case GroupLockMode::S:
+            return (r == GroupLockMode::IS || r == GroupLockMode::S);
+        case GroupLockMode::SIX:
+            return (r == GroupLockMode::IS);
+        case GroupLockMode::X:
+            return false;
         default:
             return false;
     }
 }
 
-inline bool sufficient(LockDataType type, LockMode held, LockMode req) {
-    if (type == LockDataType::RECORD) return sufficient_record(held, req);
-    if (type == LockDataType::TABLE) return sufficient_table(held, req);
-    if (type == LockDataType::GAP) return held == req;
+inline bool is_compatible_record(LockMode granted, LockMode requested) {
+    // Record locks only use S/X.
+    if (granted == LockMode::SHARED && requested == LockMode::SHARED) return true;
     return false;
 }
 
-}  // namespace
+inline bool is_compatible_gap(LockMode granted, LockMode requested) {
+    // InnoDB-style: GAP_S conflicts with GAP_IX; GAP_IX compatible with GAP_IX.
+    if (granted == LockMode::GAP_SHARED && requested == LockMode::GAP_SHARED) return true;
+    if (granted == LockMode::GAP_INSERT_INTENTION && requested == LockMode::GAP_INSERT_INTENTION) return true;
+    return false;
+}
 
-bool LockManager::lock_impl(Transaction* txn, const LockDataId& lock_data_id, LockMode lock_mode) {
-    if (txn == nullptr) return false;
+inline bool is_compatible(LockMode granted, LockMode requested) {
+    if ((granted == LockMode::GAP_SHARED || granted == LockMode::GAP_INSERT_INTENTION) &&
+        (requested == LockMode::GAP_SHARED || requested == LockMode::GAP_INSERT_INTENTION)) {
+        return is_compatible_gap(granted, requested);
+    }
+    // If either side is intention/SIX, treat as table-level compatibility.
+    if (granted == LockMode::INTENTION_SHARED || granted == LockMode::INTENTION_EXCLUSIVE || granted == LockMode::S_IX ||
+        requested == LockMode::INTENTION_SHARED || requested == LockMode::INTENTION_EXCLUSIVE ||
+        requested == LockMode::S_IX) {
+        return is_compatible_table(granted, requested);
+    }
+    // Otherwise it's S/X, compatible only for S+S.
+    return is_compatible_record(granted, requested);
+}
 
-    // 2PL: cannot acquire new locks after releasing (SHRINKING)
+inline bool is_stronger_or_equal(LockMode held, LockMode requested) {
+    if (held == requested) return true;
+    // Gap locks: GAP_SHARED is stronger than insert intention (do NOT downgrade).
+    if (held == LockMode::GAP_SHARED && requested == LockMode::GAP_INSERT_INTENTION) return true;
+    if (held == LockMode::GAP_SHARED || held == LockMode::GAP_INSERT_INTENTION || requested == LockMode::GAP_SHARED ||
+        requested == LockMode::GAP_INSERT_INTENTION) {
+        return false;
+    }
+    // Treat X as strongest, SIX stronger than S/IX, S stronger than IS, IX stronger than IS.
+    if (held == LockMode::EXLUCSIVE) return true;
+    if (requested == LockMode::EXLUCSIVE) return false;
+
+    if (held == LockMode::S_IX) {
+        return requested == LockMode::SHARED || requested == LockMode::INTENTION_EXCLUSIVE ||
+               requested == LockMode::INTENTION_SHARED;
+    }
+    if (requested == LockMode::S_IX) return false;
+
+    if (held == LockMode::SHARED) {
+        return requested == LockMode::INTENTION_SHARED;
+    }
+    if (held == LockMode::INTENTION_EXCLUSIVE) {
+        return requested == LockMode::INTENTION_SHARED;
+    }
+    return false;
+}
+
+inline void recompute_group_lock_mode(LockRequestQueue &queue) {
+    // Conservative: compute strongest group mode among granted requests.
+    GroupLockMode mode = GroupLockMode::NON_LOCK;
+    for (const auto &req : queue.request_queue_) {
+        if (!req.granted_) continue;
+        switch (req.lock_mode_) {
+            case LockMode::INTENTION_SHARED:
+                if (mode == GroupLockMode::NON_LOCK) mode = GroupLockMode::IS;
+                break;
+            case LockMode::INTENTION_EXCLUSIVE:
+                if (mode == GroupLockMode::NON_LOCK || mode == GroupLockMode::IS) mode = GroupLockMode::IX;
+                break;
+            case LockMode::SHARED:
+                if (mode == GroupLockMode::NON_LOCK || mode == GroupLockMode::IS) mode = GroupLockMode::S;
+                break;
+            case LockMode::S_IX:
+                mode = GroupLockMode::SIX;
+                break;
+            case LockMode::EXLUCSIVE:
+                mode = GroupLockMode::X;
+                break;
+            default:
+                break;
+        }
+        if (mode == GroupLockMode::X) break;
+    }
+    queue.group_lock_mode_ = mode;
+}
+
+inline void ensure_growing(Transaction *txn) {
+    if (txn == nullptr) return;
     if (txn->get_state() == TransactionState::SHRINKING) {
         throw TransactionAbortException(txn->get_transaction_id(), AbortReason::LOCK_ON_SHIRINKING);
     }
     if (txn->get_state() == TransactionState::DEFAULT) {
         txn->set_state(TransactionState::GROWING);
     }
+}
 
-    std::unique_lock<std::mutex> lock(latch_);
-    auto& queue = lock_table_[lock_data_id];
+bool lock_impl(std::unordered_map<LockDataId, LockRequestQueue> &lock_table, std::mutex &latch, Transaction *txn,
+               const LockDataId &lock_id, LockMode requested) {
+    if (txn == nullptr) return true;
+    ensure_growing(txn);
 
-    // If the txn already has a granted lock on this object, check if it's sufficient or needs upgrade.
-    for (auto& req : queue.request_queue_) {
-        if (req.txn_id_ != txn->get_transaction_id()) continue;
-        if (req.granted_ && sufficient(lock_data_id.type_, req.lock_mode_, lock_mode)) {
-            txn->get_lock_set()->insert(lock_data_id);
+    std::unique_lock<std::mutex> lk(latch);
+    auto &queue = lock_table[lock_id];
+
+    // Check if this txn already has a granted lock on the same resource.
+    auto it_self = queue.request_queue_.end();
+    for (auto it = queue.request_queue_.begin(); it != queue.request_queue_.end(); ++it) {
+        if (it->txn_id_ == txn->get_transaction_id()) {
+            it_self = it;
+            break;
+        }
+    }
+
+    if (it_self != queue.request_queue_.end() && it_self->granted_) {
+        // Already holds some lock: idempotent or upgrade.
+        if (is_stronger_or_equal(it_self->lock_mode_, requested)) {
+            // Already sufficient.
+            txn->get_lock_set()->insert(lock_id);
             return true;
         }
-
-        // Upgrade path (no-wait): abort immediately if conflicts exist.
-        for (const auto& other : queue.request_queue_) {
-            if (!other.granted_) continue;
-            if (other.txn_id_ == txn->get_transaction_id()) continue;
-            if (!compatible(lock_data_id.type_, lock_mode, other.lock_mode_)) {
+        // Upgrade path: only if compatible with all other granted locks.
+        for (const auto &req : queue.request_queue_) {
+            if (!req.granted_) continue;
+            if (req.txn_id_ == txn->get_transaction_id()) continue;
+            if (!is_compatible(req.lock_mode_, requested)) {
                 throw TransactionAbortException(txn->get_transaction_id(), AbortReason::DEADLOCK_PREVENTION);
             }
         }
-        req.lock_mode_ = lock_mode;
-        req.granted_ = true;
-        txn->get_lock_set()->insert(lock_data_id);
+        it_self->lock_mode_ = requested;
+        recompute_group_lock_mode(queue);
+        txn->get_lock_set()->insert(lock_id);
         return true;
     }
 
-    // New request (no-wait): check compatibility with granted locks
-    for (const auto& other : queue.request_queue_) {
-        if (!other.granted_) continue;
-        if (other.txn_id_ == txn->get_transaction_id()) continue;
-        if (!compatible(lock_data_id.type_, lock_mode, other.lock_mode_)) {
+    // No lock held: check compatibility with all granted locks (no-wait).
+    for (const auto &req : queue.request_queue_) {
+        if (!req.granted_) continue;
+        if (req.txn_id_ == txn->get_transaction_id()) continue;
+        if (!is_compatible(req.lock_mode_, requested)) {
             throw TransactionAbortException(txn->get_transaction_id(), AbortReason::DEADLOCK_PREVENTION);
         }
     }
 
-    queue.request_queue_.emplace_back(txn->get_transaction_id(), lock_mode);
+    // Grant immediately.
+    queue.request_queue_.emplace_back(txn->get_transaction_id(), requested);
     queue.request_queue_.back().granted_ = true;
-    txn->get_lock_set()->insert(lock_data_id);
+    recompute_group_lock_mode(queue);
+    txn->get_lock_set()->insert(lock_id);
     return true;
 }
+
+}  // namespace
 
 /**
  * @description: 申请行级共享锁
@@ -169,7 +215,7 @@ bool LockManager::lock_impl(Transaction* txn, const LockDataId& lock_data_id, Lo
  */
 bool LockManager::lock_shared_on_record(Transaction* txn, const Rid& rid, int tab_fd) {
     LockDataId lock_id(tab_fd, rid, LockDataType::RECORD);
-    return lock_impl(txn, lock_id, LockMode::SHARED);
+    return lock_impl(lock_table_, latch_, txn, lock_id, LockMode::SHARED);
 }
 
 /**
@@ -181,7 +227,7 @@ bool LockManager::lock_shared_on_record(Transaction* txn, const Rid& rid, int ta
  */
 bool LockManager::lock_exclusive_on_record(Transaction* txn, const Rid& rid, int tab_fd) {
     LockDataId lock_id(tab_fd, rid, LockDataType::RECORD);
-    return lock_impl(txn, lock_id, LockMode::EXLUCSIVE);
+    return lock_impl(lock_table_, latch_, txn, lock_id, LockMode::EXLUCSIVE);
 }
 
 /**
@@ -192,7 +238,7 @@ bool LockManager::lock_exclusive_on_record(Transaction* txn, const Rid& rid, int
  */
 bool LockManager::lock_shared_on_table(Transaction* txn, int tab_fd) {
     LockDataId lock_id(tab_fd, LockDataType::TABLE);
-    return lock_impl(txn, lock_id, LockMode::SHARED);
+    return lock_impl(lock_table_, latch_, txn, lock_id, LockMode::SHARED);
 }
 
 /**
@@ -203,7 +249,7 @@ bool LockManager::lock_shared_on_table(Transaction* txn, int tab_fd) {
  */
 bool LockManager::lock_exclusive_on_table(Transaction* txn, int tab_fd) {
     LockDataId lock_id(tab_fd, LockDataType::TABLE);
-    return lock_impl(txn, lock_id, LockMode::EXLUCSIVE);
+    return lock_impl(lock_table_, latch_, txn, lock_id, LockMode::EXLUCSIVE);
 }
 
 /**
@@ -214,7 +260,7 @@ bool LockManager::lock_exclusive_on_table(Transaction* txn, int tab_fd) {
  */
 bool LockManager::lock_IS_on_table(Transaction* txn, int tab_fd) {
     LockDataId lock_id(tab_fd, LockDataType::TABLE);
-    return lock_impl(txn, lock_id, LockMode::INTENTION_SHARED);
+    return lock_impl(lock_table_, latch_, txn, lock_id, LockMode::INTENTION_SHARED);
 }
 
 /**
@@ -225,7 +271,17 @@ bool LockManager::lock_IS_on_table(Transaction* txn, int tab_fd) {
  */
 bool LockManager::lock_IX_on_table(Transaction* txn, int tab_fd) {
     LockDataId lock_id(tab_fd, LockDataType::TABLE);
-    return lock_impl(txn, lock_id, LockMode::INTENTION_EXCLUSIVE);
+    return lock_impl(lock_table_, latch_, txn, lock_id, LockMode::INTENTION_EXCLUSIVE);
+}
+
+bool LockManager::lock_shared_on_gap(Transaction* txn, int index_fd, const std::string& gap_key) {
+    LockDataId lock_id(index_fd, gap_key);
+    return lock_impl(lock_table_, latch_, txn, lock_id, LockMode::GAP_SHARED);
+}
+
+bool LockManager::lock_IX_on_gap(Transaction* txn, int index_fd, const std::string& gap_key) {
+    LockDataId lock_id(index_fd, gap_key);
+    return lock_impl(lock_table_, latch_, txn, lock_id, LockMode::GAP_INSERT_INTENTION);
 }
 
 /**
@@ -235,65 +291,34 @@ bool LockManager::lock_IX_on_table(Transaction* txn, int tab_fd) {
  * @param {LockDataId} lock_data_id 要释放的锁ID
  */
 bool LockManager::unlock(Transaction* txn, LockDataId lock_data_id) {
-    if (txn == nullptr) return false;
-
-    std::unique_lock<std::mutex> lock(latch_);
+    if (txn == nullptr) return true;
+    std::unique_lock<std::mutex> lk(latch_);
     auto it = lock_table_.find(lock_data_id);
     if (it == lock_table_.end()) return false;
 
-    auto& queue = it->second;
+    auto &queue = it->second;
+    bool removed = false;
     for (auto req_it = queue.request_queue_.begin(); req_it != queue.request_queue_.end(); ++req_it) {
-        if (req_it->txn_id_ != txn->get_transaction_id()) continue;
-        queue.request_queue_.erase(req_it);
-        break;
+        if (req_it->txn_id_ == txn->get_transaction_id()) {
+            queue.request_queue_.erase(req_it);
+            removed = true;
+            break;
+        }
     }
+    if (!removed) return false;
+
+    recompute_group_lock_mode(queue);
     if (queue.request_queue_.empty()) {
         lock_table_.erase(it);
     }
-    lock.unlock();
 
-    // Update txn lock set
-    txn->get_lock_set()->erase(lock_data_id);
+    // Update txn lock set and phase.
+    auto lock_set = txn->get_lock_set();
+    if (lock_set != nullptr) {
+        lock_set->erase(lock_data_id);
+    }
     if (txn->get_state() == TransactionState::GROWING) {
         txn->set_state(TransactionState::SHRINKING);
     }
     return true;
-}
-
-bool LockManager::unlock_all(Transaction* txn) {
-    if (txn == nullptr) return false;
-    std::unique_lock<std::mutex> lock(latch_);
-    for (auto it = lock_table_.begin(); it != lock_table_.end();) {
-        auto& queue = it->second;
-        for (auto req_it = queue.request_queue_.begin(); req_it != queue.request_queue_.end();) {
-            if (req_it->txn_id_ == txn->get_transaction_id()) {
-                req_it = queue.request_queue_.erase(req_it);
-            } else {
-                ++req_it;
-            }
-        }
-        if (queue.request_queue_.empty()) {
-            it = lock_table_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    lock.unlock();
-
-    // Update txn lock set
-    txn->get_lock_set()->clear();
-    if (txn->get_state() == TransactionState::GROWING) {
-        txn->set_state(TransactionState::SHRINKING);
-    }
-    return true;
-}
-
-bool LockManager::lock_shared_on_gap(Transaction* txn, const LockDataId& gap_id) {
-    assert(gap_id.type_ == LockDataType::GAP);
-    return lock_impl(txn, gap_id, LockMode::GAP_SHARED);
-}
-
-bool LockManager::lock_insert_intention_on_gap(Transaction* txn, const LockDataId& gap_id) {
-    assert(gap_id.type_ == LockDataType::GAP);
-    return lock_impl(txn, gap_id, LockMode::INSERT_INTENTION);
 }

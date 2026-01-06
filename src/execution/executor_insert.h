@@ -45,28 +45,6 @@ class InsertExecutor : public AbstractExecutor {
             if (val.raw == nullptr) val.init_raw(col.len);
             memcpy(rec.data + col.offset, val.raw->data, col.len);
         }
-
-        // next-key locking: insert intention on index gaps before modifying data/index
-        if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
-            for (auto& index : tab_.indexes) {
-                auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                std::string key;
-                key.resize(index.col_tot_len);
-                int offset = 0;
-                for (int i = 0; i < index.col_num; ++i) {
-                    memcpy(key.data() + offset, rec.data + index.cols[i].offset, index.cols[i].len);
-                    offset += index.cols[i].len;
-                }
-                Iid pos = ih->lower_bound(key.data());
-                std::string right_key;
-                bool right_inf = !ih->get_key(pos, &right_key);
-                std::string left_key;
-                bool left_inf = !ih->get_prev_key(pos, &left_key);
-                LockDataId gap_id(ih->get_fd(), left_inf ? std::string() : left_key, right_inf ? std::string() : right_key,
-                                  left_inf, right_inf, LockDataType::GAP);
-                context_->lock_mgr_->lock_insert_intention_on_gap(context_->txn_, gap_id);
-            }
-        }
         // Insert into record file
         rid_ = fh_->insert_record(rec.data, context_);
 
@@ -74,19 +52,19 @@ class InsertExecutor : public AbstractExecutor {
         for (size_t i = 0; i < tab_.indexes.size(); ++i) {
             auto& index = tab_.indexes[i];
             auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-            char* key = new char[index.col_tot_len];
+            std::unique_ptr<char[]> key = std::make_unique<char[]>(index.col_tot_len);
             int offset = 0;
-            for (size_t i = 0; i < index.col_num; ++i) {
-                memcpy(key + offset, rec.data + index.cols[i].offset, index.cols[i].len);
-                offset += index.cols[i].len;
+            for (int j = 0; j < index.col_num; ++j) {
+                memcpy(key.get() + offset, rec.data + index.cols[j].offset, index.cols[j].len);
+                offset += index.cols[j].len;
             }
-            ih->insert_entry(key, rid_, context_->txn_);
-            delete[] key;
-        }
-
-        // Append write record for transaction rollback
-        if (context_ != nullptr && context_->txn_ != nullptr) {
-            context_->txn_->append_write_record(new WriteRecord(WType::INSERT_TUPLE, tab_name_, rid_));
+            // Insert intention on target gap (InnoDB-style)
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+                Iid right = ih->lower_bound(key.get());
+                std::string gap_key = ih->get_gap_key(right);
+                context_->lock_mgr_->lock_IX_on_gap(context_->txn_, ih->GetFd(), gap_key);
+            }
+            ih->insert_entry(key.get(), rid_, context_->txn_);
         }
         return nullptr;
     }

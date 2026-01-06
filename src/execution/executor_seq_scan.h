@@ -87,14 +87,9 @@ class SeqScanExecutor : public AbstractExecutor {
      *
      */
     void beginTuple() override {
-        // 表级意向读锁（多粒度锁）
+        // No usable index: use table S lock to prevent phantoms under serializable isolation.
         if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
-            context_->lock_mgr_->lock_IS_on_table(context_->txn_, fh_->GetFd());
-            // 若表上存在索引，为规避“插入到最大 key 之后”的幻读，需要额外锁住 supremum（用伪 RID 表示）
-            const auto& tab = sm_manager_->db_.get_table(tab_name_);
-            if (!tab.indexes.empty()) {
-                context_->lock_mgr_->lock_shared_on_record(context_->txn_, Rid{RM_NO_PAGE, RM_NO_PAGE}, fh_->GetFd());
-            }
+            context_->lock_mgr_->lock_shared_on_table(context_->txn_, fh_->GetFd());
         }
         scan_ = std::make_unique<RmScan>(fh_);
         checkCondition();

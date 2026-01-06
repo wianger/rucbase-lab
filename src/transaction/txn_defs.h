@@ -65,7 +65,7 @@ class WriteRecord {
     RmRecord record_;
 };
 
-/* 多粒度锁，加锁对象的类型，包括记录和表 */
+/* 多粒度锁，加锁对象的类型，包括记录、表、以及索引间隙（next-key/gap） */
 enum class LockDataType { TABLE = 0, RECORD = 1, GAP = 2 };
 
 /**
@@ -88,65 +88,50 @@ class LockDataId {
         fd_ = fd;
         rid_ = rid;
         type_ = type;
-        gap_left_inf_ = true;
-        gap_right_inf_ = true;
     }
 
-    /* 间隙锁（index key space gap） */
-    LockDataId(int index_fd, std::string left_key, std::string right_key, bool left_inf, bool right_inf,
-               LockDataType type) {
-        assert(type == LockDataType::GAP);
+    /* 间隙锁（索引级）：用右边界标识一个 gap（gap-before-right_key），right_key 的内容由上层序列化到 gap_key_ */
+    LockDataId(int index_fd, const std::string &gap_key) {
         fd_ = index_fd;
         rid_.page_no = -1;
         rid_.slot_no = -1;
-        type_ = type;
-        gap_left_key_ = std::move(left_key);
-        gap_right_key_ = std::move(right_key);
-        gap_left_inf_ = left_inf;
-        gap_right_inf_ = right_inf;
+        type_ = LockDataType::GAP;
+        gap_key_ = gap_key;
+    }
+
+    inline uint64_t Get() const {
+        // Encode into a stable 64-bit integer without UB:
+        // [63..62]=type(2 bits) [61..48]=fd(14 bits) [47..16]=payload(32 bits) [15..0]=payload(16 bits)
+        const uint64_t type_bits = static_cast<uint64_t>(type_) & 0x3ull;
+        const uint64_t fd_bits = static_cast<uint64_t>(fd_) & 0x3fffull;  // fd <= 8192 in DiskManager
+        if (type_ == LockDataType::TABLE) {
+            return (type_bits << 62) | (fd_bits << 48);
+        }
+        if (type_ == LockDataType::RECORD) {
+            const uint64_t page_bits = static_cast<uint64_t>(static_cast<uint32_t>(rid_.page_no));
+            const uint64_t slot_bits = static_cast<uint64_t>(static_cast<uint16_t>(rid_.slot_no));
+            return (type_bits << 62) | (fd_bits << 48) | (page_bits << 16) | slot_bits;
+        }
+        // GAP
+        const uint64_t h32 = static_cast<uint64_t>(std::hash<std::string>()(gap_key_) & 0xffffffffull);
+        return (type_bits << 62) | (fd_bits << 48) | (h32 << 16);
     }
 
     bool operator==(const LockDataId &other) const {
         if (type_ != other.type_) return false;
         if (fd_ != other.fd_) return false;
-        if (type_ == LockDataType::TABLE) return true;
-        if (type_ == LockDataType::RECORD) return rid_ == other.rid_;
-        // GAP
-        return gap_left_inf_ == other.gap_left_inf_ && gap_right_inf_ == other.gap_right_inf_ &&
-               gap_left_key_ == other.gap_left_key_ && gap_right_key_ == other.gap_right_key_;
+        if (type_ == LockDataType::GAP) return gap_key_ == other.gap_key_;
+        return rid_ == other.rid_;
     }
     int fd_;
     Rid rid_;
     LockDataType type_;
-
-    // For GAP locks (fixed-length key bytes)
-    std::string gap_left_key_;
-    std::string gap_right_key_;
-    bool gap_left_inf_{true};
-    bool gap_right_inf_{true};
+    std::string gap_key_;
 };
 
 template <>
 struct std::hash<LockDataId> {
-    size_t operator()(const LockDataId &obj) const {
-        size_t seed = 0;
-        auto hash_combine = [&](size_t v) {
-            // boost-like hash combine
-            seed ^= v + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
-        };
-        hash_combine(std::hash<int>()(static_cast<int>(obj.type_)));
-        hash_combine(std::hash<int>()(obj.fd_));
-        if (obj.type_ == LockDataType::RECORD) {
-            hash_combine(std::hash<int>()(obj.rid_.page_no));
-            hash_combine(std::hash<int>()(obj.rid_.slot_no));
-        } else if (obj.type_ == LockDataType::GAP) {
-            hash_combine(std::hash<bool>()(obj.gap_left_inf_));
-            hash_combine(std::hash<bool>()(obj.gap_right_inf_));
-            hash_combine(std::hash<std::string>()(obj.gap_left_key_));
-            hash_combine(std::hash<std::string>()(obj.gap_right_key_));
-        }
-        return seed;
-    }
+    size_t operator()(const LockDataId &obj) const { return std::hash<uint64_t>()(obj.Get()); }
 };
 
 /* 事务回滚原因 */

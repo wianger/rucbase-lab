@@ -10,41 +10,34 @@ See the Mulan PSL v2 for more details. */
 
 #include "transaction_manager.h"
 
-#include <cstring>
-#include <vector>
-
-#include "common/context.h"
 #include "record/rm_file_handle.h"
 #include "system/sm_manager.h"
 
 std::unordered_map<txn_id_t, Transaction*> TransactionManager::txn_map = {};
 
-static std::string make_index_key(const IndexMeta& index, const char* rec_data) {
-    std::string key;
-    key.resize(index.col_tot_len);
-    int offset = 0;
-    for (int i = 0; i < index.col_num; ++i) {
-        const auto& col = index.cols[i];
-        std::memcpy(key.data() + offset, rec_data + col.offset, col.len);
-        offset += col.len;
-    }
-    return key;
-}
+namespace {
 
-static void release_all_locks(Transaction* txn, LockManager* lock_manager) {
-    if (txn == nullptr || lock_manager == nullptr) return;
-    // Use lock manager's full scan to ensure no leftover lock request remains in lock table.
-    lock_manager->unlock_all(txn);
-}
-
-static void clear_write_set(Transaction* txn) {
-    if (txn == nullptr) return;
-    auto ws = txn->get_write_set();
-    for (auto* wr : *ws) {
+inline void free_write_set(const std::shared_ptr<std::deque<WriteRecord*>>& write_set) {
+    if (write_set == nullptr) return;
+    for (auto* wr : *write_set) {
         delete wr;
     }
-    ws->clear();
+    write_set->clear();
 }
+
+inline void release_all_locks(LockManager* lock_manager, Transaction* txn) {
+    if (lock_manager == nullptr || txn == nullptr) return;
+    auto lock_set = txn->get_lock_set();
+    if (lock_set == nullptr) return;
+    // Copy to avoid iterator invalidation if unlock() touches txn->lock_set_.
+    std::vector<LockDataId> locks(lock_set->begin(), lock_set->end());
+    for (const auto& lid : locks) {
+        lock_manager->unlock(txn, lid);
+    }
+    lock_set->clear();
+}
+
+}  // namespace
 
 /**
  * @description: 事务的开始方法
@@ -62,20 +55,14 @@ Transaction* TransactionManager::begin(Transaction* txn, LogManager* log_manager
     if (txn == nullptr) {
         txn_id_t txn_id = next_txn_id_.fetch_add(1);
         txn = new Transaction(txn_id);
-        txn->set_start_ts(next_timestamp_.fetch_add(1));
     }
-
-    // A new transaction starts in GROWING phase under 2PL
+    txn->set_start_ts(next_timestamp_.fetch_add(1));
     txn->set_state(TransactionState::GROWING);
 
-    // Register into global txn table
     {
         std::unique_lock<std::mutex> lock(latch_);
         TransactionManager::txn_map[txn->get_transaction_id()] = txn;
     }
-
-    // NOTE: WAL is not required by Lab4 tests; keep API compatibility without forcing external config symbols.
-    (void)log_manager;
     return txn;
 }
 
@@ -91,33 +78,31 @@ void TransactionManager::commit(Transaction* txn, LogManager* log_manager) {
     // 3. 释放事务相关资源，eg.锁集
     // 4. 把事务日志刷入磁盘中
     // 5. 更新事务状态
+
     if (txn == nullptr) return;
-    if (txn->get_state() == TransactionState::ABORTED) {
-        // Do not turn an aborted transaction into committed; best-effort cleanup only.
-        if (concurrency_mode_ == ConcurrencyMode::TWO_PHASE_LOCKING) {
-            release_all_locks(txn, lock_manager_);
-        }
-        clear_write_set(txn);
-        if (log_manager != nullptr) {
-            log_manager->flush_log_to_disk();
-        }
-        return;
-    }
 
-    // Release all locks (strict 2PL releases at commit)
-    if (concurrency_mode_ == ConcurrencyMode::TWO_PHASE_LOCKING) {
-        release_all_locks(txn, lock_manager_);
-    }
+    // Release all locks (strict 2PL: release at commit).
+    release_all_locks(lock_manager_, txn);
 
-    // Clear write set & other txn-local resources
-    clear_write_set(txn);
+    // Clear write set (changes are already applied to storage).
+    free_write_set(txn->get_write_set());
 
-    // Flush log buffer if provided
+    // Flush logs (if implemented).
     if (log_manager != nullptr) {
         log_manager->flush_log_to_disk();
     }
 
     txn->set_state(TransactionState::COMMITTED);
+
+    // Remove from global txn map and free memory.
+    {
+        std::unique_lock<std::mutex> lock(latch_);
+        auto it = TransactionManager::txn_map.find(txn->get_transaction_id());
+        if (it != TransactionManager::txn_map.end()) {
+            TransactionManager::txn_map.erase(it);
+        }
+    }
+    delete txn;
 }
 
 /**
@@ -133,104 +118,115 @@ void TransactionManager::abort(Transaction* txn, LogManager* log_manager) {
     // 4. 把事务日志刷入磁盘中
     // 5. 更新事务状态
     if (txn == nullptr) return;
-    if (txn->get_state() == TransactionState::ABORTED) {
-        // idempotent abort
-        if (concurrency_mode_ == ConcurrencyMode::TWO_PHASE_LOCKING) {
-            release_all_locks(txn, lock_manager_);
-        }
-        clear_write_set(txn);
-        if (log_manager != nullptr) {
-            log_manager->flush_log_to_disk();
-        }
-        return;
-    }
 
-    // Build a minimal context for undo operations (lock_manager is used by RM layer hooks)
-    Context context(lock_manager_, log_manager, txn);
+    // Undo all writes in reverse order.
+    auto write_set = txn->get_write_set();
+    if (write_set != nullptr) {
+        for (auto it = write_set->rbegin(); it != write_set->rend(); ++it) {
+            WriteRecord* wr = *it;
+            if (wr == nullptr) continue;
 
-    // Undo all writes in reverse order
-    auto ws = txn->get_write_set();
-    for (auto it = ws->rbegin(); it != ws->rend(); ++it) {
-        WriteRecord* wr = *it;
-        if (wr == nullptr) continue;
+            try {
+                const std::string& tab_name = wr->GetTableName();
+                auto fh_it = sm_manager_->fhs_.find(tab_name);
+                if (fh_it == sm_manager_->fhs_.end()) {
+                    continue;
+                }
+                RmFileHandle* fh = fh_it->second.get();
+                const Rid rid = wr->GetRid();
 
-        const std::string& tab_name = wr->GetTableName();
-        const Rid& rid = wr->GetRid();
-
-        // Fetch table meta and handles
-        TabMeta& tab = sm_manager_->db_.get_table(tab_name);
-        RmFileHandle* fh = sm_manager_->fhs_.at(tab_name).get();
-
-        switch (wr->GetWriteType()) {
-            case WType::INSERT_TUPLE: {
-                // Need current tuple value to rollback index entries
-                auto rec = fh->get_record(rid, &context);
-                if (rec != nullptr) {
-                    // Delete from all indexes
+                // Index maintenance (best-effort): only if index handles exist in sm_manager_->ihs_.
+                auto apply_index_delete = [&](const TabMeta& tab, const char* rec_data) {
+                    if (rec_data == nullptr) return;
                     for (const auto& index : tab.indexes) {
-                        auto index_name = sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
-                        auto ih = sm_manager_->ihs_.at(index_name).get();
-                        std::string key = make_index_key(index, rec->data);
-                        ih->delete_entry(key.data(), txn);
+                        const std::string ix_name = sm_manager_->get_ix_manager()->get_index_name(tab.name, index.cols);
+                        auto ih_it = sm_manager_->ihs_.find(ix_name);
+                        if (ih_it == sm_manager_->ihs_.end()) continue;
+                        auto* ih = ih_it->second.get();
+                        std::unique_ptr<char[]> key = std::make_unique<char[]>(index.col_tot_len);
+                        int off = 0;
+                        for (int i = 0; i < index.col_num; ++i) {
+                            memcpy(key.get() + off, rec_data + index.cols[i].offset, index.cols[i].len);
+                            off += index.cols[i].len;
+                        }
+                        ih->delete_entry(key.get(), txn);
                     }
-                }
-                // Delete record
-                fh->delete_record(rid, &context);
-                break;
-            }
-            case WType::DELETE_TUPLE: {
-                // Re-insert record at original rid
-                RmRecord& old_rec = wr->GetRecord();
-                fh->insert_record(rid, old_rec.data);
-                // Re-insert all index entries
-                for (const auto& index : tab.indexes) {
-                    auto index_name = sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
-                    auto ih = sm_manager_->ihs_.at(index_name).get();
-                    std::string key = make_index_key(index, old_rec.data);
-                    ih->insert_entry(key.data(), rid, txn);
-                }
-                break;
-            }
-            case WType::UPDATE_TUPLE: {
-                // Remove current index entries, restore old tuple, then insert old index entries
-                auto cur_rec = fh->get_record(rid, &context);
-                if (cur_rec != nullptr) {
+                };
+
+                auto apply_index_insert = [&](const TabMeta& tab, const char* rec_data) {
+                    if (rec_data == nullptr) return;
                     for (const auto& index : tab.indexes) {
-                        auto index_name = sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
-                        auto ih = sm_manager_->ihs_.at(index_name).get();
-                        std::string key = make_index_key(index, cur_rec->data);
-                        ih->delete_entry(key.data(), txn);
+                        const std::string ix_name = sm_manager_->get_ix_manager()->get_index_name(tab.name, index.cols);
+                        auto ih_it = sm_manager_->ihs_.find(ix_name);
+                        if (ih_it == sm_manager_->ihs_.end()) continue;
+                        auto* ih = ih_it->second.get();
+                        std::unique_ptr<char[]> key = std::make_unique<char[]>(index.col_tot_len);
+                        int off = 0;
+                        for (int i = 0; i < index.col_num; ++i) {
+                            memcpy(key.get() + off, rec_data + index.cols[i].offset, index.cols[i].len);
+                            off += index.cols[i].len;
+                        }
+                        ih->insert_entry(key.get(), rid, txn);
                     }
-                }
+                };
 
-                RmRecord& old_rec = wr->GetRecord();
-                fh->update_record(rid, old_rec.data, &context);
+                TabMeta& tab = sm_manager_->db_.get_table(tab_name);
 
-                for (const auto& index : tab.indexes) {
-                    auto index_name = sm_manager_->get_ix_manager()->get_index_name(tab_name, index.cols);
-                    auto ih = sm_manager_->ihs_.at(index_name).get();
-                    std::string key = make_index_key(index, old_rec.data);
-                    ih->insert_entry(key.data(), rid, txn);
+                switch (wr->GetWriteType()) {
+                    case WType::INSERT_TUPLE: {
+                        // Delete index entries first, then delete record.
+                        auto rec = fh->get_record(rid, nullptr);
+                        if (rec != nullptr) {
+                            apply_index_delete(tab, rec->data);
+                        }
+                        fh->delete_record(rid, nullptr);
+                        break;
+                    }
+                    case WType::DELETE_TUPLE: {
+                        // Re-insert record then insert index entries.
+                        RmRecord& old = wr->GetRecord();
+                        fh->insert_record(rid, old.data);
+                        apply_index_insert(tab, old.data);
+                        break;
+                    }
+                    case WType::UPDATE_TUPLE: {
+                        // Revert index entries if needed: delete new key (current record), insert old key (stored).
+                        auto cur = fh->get_record(rid, nullptr);
+                        if (cur != nullptr) {
+                            apply_index_delete(tab, cur->data);
+                        }
+                        RmRecord& old = wr->GetRecord();
+                        apply_index_insert(tab, old.data);
+                        fh->update_record(rid, old.data, nullptr);
+                        break;
+                    }
+                    default:
+                        break;
                 }
-                break;
+            } catch (...) {
+                // Abort should be best-effort and must not throw.
+                continue;
             }
-            default:
-                break;
         }
     }
 
-    // Free write records
-    clear_write_set(txn);
+    // Release locks and cleanup.
+    release_all_locks(lock_manager_, txn);
+    free_write_set(txn->get_write_set());
 
-    // Release all locks
-    if (concurrency_mode_ == ConcurrencyMode::TWO_PHASE_LOCKING) {
-        release_all_locks(txn, lock_manager_);
-    }
-
-    // Flush log buffer if provided
     if (log_manager != nullptr) {
         log_manager->flush_log_to_disk();
     }
 
     txn->set_state(TransactionState::ABORTED);
+
+    // Remove from global txn map and free memory.
+    {
+        std::unique_lock<std::mutex> lock(latch_);
+        auto it = TransactionManager::txn_map.find(txn->get_transaction_id());
+        if (it != TransactionManager::txn_map.end()) {
+            TransactionManager::txn_map.erase(it);
+        }
+    }
+    delete txn;
 }

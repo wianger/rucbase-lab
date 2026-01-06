@@ -744,74 +744,51 @@ Iid IxIndexHandle::leaf_begin() const {
     return iid;
 }
 
-bool IxIndexHandle::get_key(const Iid& iid, std::string* key) const {
-    if (key == nullptr) return false;
-    if (iid.page_no == IX_NO_PAGE) return false;
+std::string IxIndexHandle::get_gap_key(const Iid& iid) const {
+    // Supremum sentinel: length differs from real keys (col_tot_len_) to avoid collision with real key bytes.
+    auto make_supremum = [&]() -> std::string {
+        return std::string("\xFF", 1) + std::string(file_hdr_->col_tot_len_, '\xFF');
+    };
 
+    if (iid.page_no == IX_NO_PAGE) return make_supremum();
+
+    // Fetch current leaf.
     Page* page = buffer_pool_manager_->fetch_page(PageId{fd_, iid.page_no});
-    if (page == nullptr) throw InternalError("Failed to fetch index page");
     page->r_latch();
     IxNodeHandle node(file_hdr_, page);
-    bool ok = false;
-    if (node.is_leaf_page() && iid.slot_no >= 0 && iid.slot_no < node.get_size()) {
-        key->assign(node.get_key(iid.slot_no), node.get_key(iid.slot_no) + file_hdr_->col_tot_len_);
-        ok = true;
-    }
-    page->r_unlatch();
-    buffer_pool_manager_->unpin_page(page->get_page_id(), false);
-    return ok;
-}
+    assert(node.is_leaf_page());
 
-bool IxIndexHandle::get_prev_key(const Iid& iid, std::string* key) const {
-    if (key == nullptr) return false;
-    if (iid.page_no == IX_NO_PAGE) return false;
-
-    Page* page = buffer_pool_manager_->fetch_page(PageId{fd_, iid.page_no});
-    if (page == nullptr) throw InternalError("Failed to fetch index page");
-    page->r_latch();
-    IxNodeHandle node(file_hdr_, page);
-    bool ok = false;
-
-    if (!node.is_leaf_page()) {
+    // If iid points to an existing key, use it as the right boundary.
+    if (iid.slot_no >= 0 && iid.slot_no < node.get_size()) {
+        std::string key(node.get_key(iid.slot_no), file_hdr_->col_tot_len_);
         page->r_unlatch();
         buffer_pool_manager_->unpin_page(page->get_page_id(), false);
-        return false;
+        return key;
     }
 
-    // If iid points within current leaf (or end position in this leaf), predecessor may be in this leaf.
-    if (node.get_size() > 0) {
-        if (iid.slot_no > 0 && iid.slot_no <= node.get_size()) {
-            int prev_slot = std::min(iid.slot_no - 1, node.get_size() - 1);
-            key->assign(node.get_key(prev_slot), node.get_key(prev_slot) + file_hdr_->col_tot_len_);
-            ok = true;
-        } else if (iid.slot_no == node.get_size()) {
-            // end position in this leaf
-            int prev_slot = node.get_size() - 1;
-            key->assign(node.get_key(prev_slot), node.get_key(prev_slot) + file_hdr_->col_tot_len_);
-            ok = true;
-        }
-    }
-
-    // If no predecessor in this leaf, try previous leaf
-    page_id_t prev_leaf = node.get_prev_leaf();
+    // iid at end of this leaf: the right boundary is the first key of next leaf; if none, use supremum.
+    page_id_t cur_leaf = node.get_page_no();
+    page_id_t next_leaf = node.get_next_leaf();
     page->r_unlatch();
     buffer_pool_manager_->unpin_page(page->get_page_id(), false);
 
-    if (ok) return true;
-    if (prev_leaf == IX_NO_PAGE || prev_leaf == IX_LEAF_HEADER_PAGE) return false;
-
-    Page* ppage = buffer_pool_manager_->fetch_page(PageId{fd_, prev_leaf});
-    if (ppage == nullptr) throw InternalError("Failed to fetch index page");
-    ppage->r_latch();
-    IxNodeHandle pnode(file_hdr_, ppage);
-    if (pnode.is_leaf_page() && pnode.get_size() > 0) {
-        int prev_slot = pnode.get_size() - 1;
-        key->assign(pnode.get_key(prev_slot), pnode.get_key(prev_slot) + file_hdr_->col_tot_len_);
-        ok = true;
+    if (cur_leaf == file_hdr_->last_leaf_) {
+        return make_supremum();
     }
-    ppage->r_unlatch();
-    buffer_pool_manager_->unpin_page(ppage->get_page_id(), false);
-    return ok;
+
+    Page* next_page = buffer_pool_manager_->fetch_page(PageId{fd_, next_leaf});
+    next_page->r_latch();
+    IxNodeHandle next_node(file_hdr_, next_page);
+    assert(next_node.is_leaf_page());
+    std::string key;
+    if (next_node.get_size() > 0) {
+        key.assign(next_node.get_key(0), file_hdr_->col_tot_len_);
+    } else {
+        key = make_supremum();
+    }
+    next_page->r_unlatch();
+    buffer_pool_manager_->unpin_page(next_page->get_page_id(), false);
+    return key;
 }
 
 /**

@@ -17,12 +17,40 @@ See the Mulan PSL v2 for more details. */
  * @return {lsn_t} 返回该日志的日志记录号
  */
 lsn_t LogManager::add_log_to_buffer(LogRecord* log_record) {
-  
+    if (log_record == nullptr) return INVALID_LSN;
+
+    std::unique_lock<std::mutex> lk(latch_);
+
+    // Assign global LSN.
+    log_record->lsn_ = global_lsn_.fetch_add(1);
+
+    // If buffer is full, flush first.
+    if (log_buffer_.is_full(static_cast<int>(log_record->log_tot_len_))) {
+        if (log_buffer_.offset_ > 0) {
+            disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
+            persist_lsn_ = log_record->lsn_ - 1;
+            memset(log_buffer_.buffer_, 0, sizeof(log_buffer_.buffer_));
+            log_buffer_.offset_ = 0;
+        }
+    }
+
+    // Serialize and append.
+    log_record->serialize(log_buffer_.buffer_ + log_buffer_.offset_);
+    log_buffer_.offset_ += static_cast<int>(log_record->log_tot_len_);
+
+    return log_record->lsn_;
 }
 
 /**
  * @description: 把日志缓冲区的内容刷到磁盘中，由于目前只设置了一个缓冲区，因此需要阻塞其他日志操作
  */
 void LogManager::flush_log_to_disk() {
+    std::unique_lock<std::mutex> lk(latch_);
+    if (log_buffer_.offset_ <= 0) return;
 
+    disk_manager_->write_log(log_buffer_.buffer_, log_buffer_.offset_);
+    persist_lsn_ = global_lsn_.load() - 1;
+
+    memset(log_buffer_.buffer_, 0, sizeof(log_buffer_.buffer_));
+    log_buffer_.offset_ = 0;
 }

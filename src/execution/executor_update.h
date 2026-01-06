@@ -48,33 +48,13 @@ class UpdateExecutor : public AbstractExecutor {
     }
     std::unique_ptr<RmRecord> Next() override {
         for (const auto& rid : rids_) {
-            // 2PL: acquire IX(table) + X(record) before making any changes (including index)
+            // Acquire X on target record early to avoid partial index updates on no-wait abort.
             if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
                 context_->lock_mgr_->lock_IX_on_table(context_->txn_, fh_->GetFd());
                 context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, fh_->GetFd());
             }
-
             auto rec = fh_->get_record(rid, context_);
 
-            // Append write record before applying update, for rollback
-            if (context_ != nullptr && context_->txn_ != nullptr) {
-                context_->txn_->append_write_record(new WriteRecord(WType::UPDATE_TUPLE, tab_name_, rid, *rec));
-            }
-
-            for (auto& index : tab_.indexes) {
-                if (is_index_affected(index)) {
-                    auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols))
-                                  .get();
-                    char* key = new char[index.col_tot_len];
-                    int offset = 0;
-                    for (size_t i = 0; i < index.col_num; ++i) {
-                        memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
-                        offset += index.cols[i].len;
-                    }
-                    ih->delete_entry(key, context_->txn_);
-                    delete[] key;
-                }
-            }
             for (auto& set_clause : set_clauses_) {
                 auto col_it = get_col(tab_.cols, set_clause.lhs);
                 if (col_it->type != set_clause.rhs.type)
@@ -83,39 +63,54 @@ class UpdateExecutor : public AbstractExecutor {
                 if (set_clause.rhs.raw == nullptr) set_clause.rhs.init_raw(col_it->len);
                 memcpy(rec->data + col_it->offset, val.raw->data, col_it->len);
             }
+
+            // Acquire insert intention on target gap for new index keys BEFORE making any changes.
+            for (auto& index : tab_.indexes) {
+                if (is_index_affected(index)) {
+                    auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols))
+                                  .get();
+                    std::unique_ptr<char[]> new_key = std::make_unique<char[]>(index.col_tot_len);
+                    int offset = 0;
+                    for (int j = 0; j < index.col_num; ++j) {
+                        memcpy(new_key.get() + offset, rec->data + index.cols[j].offset, index.cols[j].len);
+                        offset += index.cols[j].len;
+                    }
+                    if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+                        Iid right = ih->lower_bound(new_key.get());
+                        std::string gap_key = ih->get_gap_key(right);
+                        context_->lock_mgr_->lock_IX_on_gap(context_->txn_, ih->GetFd(), gap_key);
+                    }
+                }
+            }
+
+            // Now delete old index entries (need old record bytes; re-read via file handle to get original).
+            auto old_rec = fh_->get_record(rid, nullptr);
+            for (auto& index : tab_.indexes) {
+                if (is_index_affected(index)) {
+                    auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols))
+                                  .get();
+                    std::unique_ptr<char[]> old_key = std::make_unique<char[]>(index.col_tot_len);
+                    int offset = 0;
+                    for (int j = 0; j < index.col_num; ++j) {
+                        memcpy(old_key.get() + offset, old_rec->data + index.cols[j].offset, index.cols[j].len);
+                        offset += index.cols[j].len;
+                    }
+                    ih->delete_entry(old_key.get(), context_->txn_);
+                }
+            }
+
             fh_->update_record(rid, rec->data, context_);
             for (auto& index : tab_.indexes) {
                 if (is_index_affected(index)) {
                     auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols))
                                   .get();
-                    // next-key locking: insert intention on new key's gap
-                    if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
-                        std::string ikey;
-                        ikey.resize(index.col_tot_len);
-                        int koffset = 0;
-                        for (int i = 0; i < index.col_num; ++i) {
-                            memcpy(ikey.data() + koffset, rec->data + index.cols[i].offset, index.cols[i].len);
-                            koffset += index.cols[i].len;
-                        }
-                        Iid pos = ih->lower_bound(ikey.data());
-                        std::string right_key;
-                        bool right_inf = !ih->get_key(pos, &right_key);
-                        std::string left_key;
-                        bool left_inf = !ih->get_prev_key(pos, &left_key);
-                        LockDataId gap_id(ih->get_fd(), left_inf ? std::string() : left_key,
-                                          right_inf ? std::string() : right_key, left_inf, right_inf,
-                                          LockDataType::GAP);
-                        context_->lock_mgr_->lock_insert_intention_on_gap(context_->txn_, gap_id);
-                    }
-
-                    char* key = new char[index.col_tot_len];
+                    std::unique_ptr<char[]> key = std::make_unique<char[]>(index.col_tot_len);
                     int offset = 0;
-                    for (size_t i = 0; i < index.col_num; ++i) {
-                        memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
-                        offset += index.cols[i].len;
+                    for (int j = 0; j < index.col_num; ++j) {
+                        memcpy(key.get() + offset, rec->data + index.cols[j].offset, index.cols[j].len);
+                        offset += index.cols[j].len;
                     }
-                    ih->insert_entry(key, rid, context_->txn_);
-                    delete[] key;
+                    ih->insert_entry(key.get(), rid, context_->txn_);
                 }
             }
         }

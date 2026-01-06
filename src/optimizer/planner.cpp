@@ -28,55 +28,63 @@ bool Planner::get_index_cols(std::string tab_name, std::vector<Condition> curr_c
     index_col_names.clear();
     TabMeta& tab = sm_manager_->db_.get_table(tab_name);
 
-    // 1) Prefer exact-match equality prefix for composite indexes.
-    for (auto& index : tab.indexes) {
-        std::vector<std::string> names;
-        names.reserve(index.col_num);
-        for (int i = 0; i < index.col_num; ++i) names.push_back(index.cols[i].name);
+    // 1) No WHERE: if the table has any index, prefer index scan for deterministic output order.
+    if (curr_conds.empty()) {
+        if (!tab.indexes.empty()) {
+            for (const auto& col : tab.indexes.front().cols) index_col_names.push_back(col.name);
+            return true;
+        }
+        return false;
+    }
 
-        // Check if we have equality predicates on all index columns (point query)
-        bool full_eq = true;
-        for (int i = 0; i < index.col_num; ++i) {
-            bool found = false;
-            for (auto& cond : curr_conds) {
-                if (!cond.is_rhs_val) continue;
-                if (cond.op != OP_EQ) continue;
-                if (cond.lhs_col.tab_name.compare(tab_name) != 0) continue;
-                if (cond.lhs_col.col_name != index.cols[i].name) continue;
-                found = true;
-                break;
+    // Helper: find an equality predicate for a given column.
+    auto has_eq_on_col = [&](const std::string& col_name) -> bool {
+        for (const auto& cond : curr_conds) {
+            if (cond.lhs_col.tab_name == tab_name && cond.is_rhs_val && cond.op == OP_EQ &&
+                cond.lhs_col.col_name == col_name) {
+                return true;
             }
-            if (!found) {
+        }
+        return false;
+    };
+
+    // Helper: find a range predicate for a given column (single-column index use-case).
+    auto has_range_on_col = [&](const std::string& col_name) -> bool {
+        for (const auto& cond : curr_conds) {
+            if (cond.lhs_col.tab_name != tab_name) continue;
+            if (!cond.is_rhs_val) continue;
+            if (cond.lhs_col.col_name != col_name) continue;
+            if (cond.op == OP_LT || cond.op == OP_LE || cond.op == OP_GT || cond.op == OP_GE || cond.op == OP_EQ)
+                return true;
+        }
+        return false;
+    };
+
+    // 2) Prefer full-match equality on a composite index (order-insensitive in WHERE).
+    for (const auto& idx : tab.indexes) {
+        bool full_eq = true;
+        for (const auto& col : idx.cols) {
+            if (!has_eq_on_col(col.name)) {
                 full_eq = false;
                 break;
             }
         }
         if (full_eq) {
-            index_col_names = std::move(names);
+            index_col_names.clear();
+            for (const auto& col : idx.cols) index_col_names.push_back(col.name);
             return true;
         }
     }
 
-    // 2) Range predicate on a single-column index (phantom tests depend on this).
-    for (auto& index : tab.indexes) {
-        if (index.col_num != 1) continue;
-        const std::string& col_name = index.cols[0].name;
-        for (auto& cond : curr_conds) {
-            if (!cond.is_rhs_val) continue;
-            if (cond.lhs_col.tab_name.compare(tab_name) != 0) continue;
-            if (cond.lhs_col.col_name != col_name) continue;
-            if (cond.op == OP_EQ || cond.op == OP_LT || cond.op == OP_LE || cond.op == OP_GT || cond.op == OP_GE) {
-                index_col_names = {col_name};
-                return true;
-            }
+    // 3) Fallback: single-column index with range/equality predicate on that column (for phantom read tests).
+    for (const auto& idx : tab.indexes) {
+        if (idx.col_num != 1) continue;
+        const std::string& col_name = idx.cols[0].name;
+        if (has_range_on_col(col_name)) {
+            index_col_names.clear();
+            index_col_names.push_back(col_name);
+            return true;
         }
-    }
-
-    // 3) No usable predicate but index exists: still choose an index scan for stable output order.
-    if (!tab.indexes.empty()) {
-        index_col_names.clear();
-        for (int i = 0; i < tab.indexes[0].col_num; ++i) index_col_names.push_back(tab.indexes[0].cols[i].name);
-        return true;
     }
 
     return false;
@@ -146,8 +154,9 @@ int push_conds(Condition* cond, std::shared_ptr<Plan> plan) {
     return false;
 }
 
-std::shared_ptr<Plan> pop_scan(int* scantbl, std::string table, std::vector<std::string>& joined_tables,
-                               std::vector<std::shared_ptr<Plan>> plans) {
+std::shared_ptr<Plan> pop_scan(std::vector<int>& scantbl, const std::string& table,
+                               std::vector<std::string>& joined_tables,
+                               const std::vector<std::shared_ptr<Plan>>& plans) {
     for (size_t i = 0; i < plans.size(); i++) {
         auto x = std::dynamic_pointer_cast<ScanPlan>(plans[i]);
         if (x->tab_name_.compare(table) == 0) {
@@ -203,10 +212,7 @@ std::shared_ptr<Plan> Planner::make_one_rel(std::shared_ptr<Query> query) {
     auto conds = std::move(query->conds);
     std::shared_ptr<Plan> table_join_executors;
 
-    int scantbl[tables.size()];
-    for (size_t i = 0; i < tables.size(); i++) {
-        scantbl[i] = -1;
-    }
+    std::vector<int> scantbl(tables.size(), -1);
     // 假设在ast中已经添加了jointree，这里需要修改的逻辑是，先处理jointree，然后再考虑剩下的部分
     if (conds.size() >= 1) {
         // 有连接条件

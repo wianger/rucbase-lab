@@ -97,16 +97,23 @@ void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t* txn_id, Co
             case T_Transaction_commit: {
                 context->txn_ = txn_mgr_->get_transaction(*txn_id);
                 txn_mgr_->commit(context->txn_, context->log_mgr_);
+                // Transaction ended; reset connection txn state to start a new one next statement.
+                *txn_id = INVALID_TXN_ID;
+                context->txn_ = nullptr;
                 break;
             }
             case T_Transaction_rollback: {
                 context->txn_ = txn_mgr_->get_transaction(*txn_id);
                 txn_mgr_->abort(context->txn_, context->log_mgr_);
+                *txn_id = INVALID_TXN_ID;
+                context->txn_ = nullptr;
                 break;
             }
             case T_Transaction_abort: {
                 context->txn_ = txn_mgr_->get_transaction(*txn_id);
                 txn_mgr_->abort(context->txn_, context->log_mgr_);
+                *txn_id = INVALID_TXN_ID;
+                context->txn_ = nullptr;
                 break;
             }
             default:
@@ -132,7 +139,7 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
     std::fstream outfile;
     outfile.open("output.txt", std::ios::out | std::ios::app);
     outfile << "|";
-    for (int i = 0; i < captions.size(); ++i) outfile << " " << captions[i] << " |";
+    for (size_t i = 0; i < captions.size(); ++i) outfile << " " << captions[i] << " |";
     outfile << "\n";
 
     // Print records
@@ -158,7 +165,7 @@ void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, 
         rec_printer.print_record(columns, context);
         // print record into file
         outfile << "|";
-        for (int i = 0; i < columns.size(); ++i) outfile << " " << columns[i] << " |";
+        for (size_t i = 0; i < columns.size(); ++i) outfile << " " << columns[i] << " |";
         outfile << "\n";
         num_rec++;
     }

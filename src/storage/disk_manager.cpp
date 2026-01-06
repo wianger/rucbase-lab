@@ -77,23 +77,21 @@ page_id_t DiskManager::allocate_page(int fd) {
 void DiskManager::deallocate_page(__attribute__((unused)) page_id_t page_id) {}
 
 bool DiskManager::is_dir(const std::string& path) {
-    struct stat st;
-    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    std::error_code ec;
+    return std::filesystem::is_directory(path, ec);
 }
 
 void DiskManager::create_dir(const std::string& path) {
-    // Create a subdirectory
-    std::string cmd = "mkdir " + path;
-    if (system(cmd.c_str()) < 0) {  // 创建一个名为path的目录
+    std::error_code ec;
+    if (!std::filesystem::create_directory(path, ec) && ec) {
         throw UnixError();
     }
 }
 
 void DiskManager::destroy_dir(const std::string& path) {
-    std::string cmd = "rm -r " + path;
-    if (system(cmd.c_str()) < 0) {
-        throw UnixError();
-    }
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+    if (ec) throw UnixError();
 }
 
 /**
