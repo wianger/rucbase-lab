@@ -23,7 +23,7 @@ enum class TransactionState { DEFAULT, GROWING, SHRINKING, COMMITTED, ABORTED };
 enum class IsolationLevel { READ_UNCOMMITTED, REPEATABLE_READ, READ_COMMITTED, SERIALIZABLE };
 
 /* 事务写操作类型，包括插入、删除、更新三种操作 */
-enum class WType { INSERT_TUPLE = 0, DELETE_TUPLE, UPDATE_TUPLE };
+enum class WType { INSERT_TUPLE = 0, DELETE_TUPLE, UPDATE_TUPLE};
 
 /**
  * @brief 事务的写操作记录，用于事务的回滚
@@ -41,22 +41,22 @@ class WriteRecord {
     WriteRecord() = default;
 
     // constructor for insert operation
-    WriteRecord(WType wtype, const std::string& tab_name, const Rid& rid)
+    WriteRecord(WType wtype, const std::string &tab_name, const Rid &rid)
         : wtype_(wtype), tab_name_(tab_name), rid_(rid) {}
 
     // constructor for delete & update operation
-    WriteRecord(WType wtype, const std::string& tab_name, const Rid& rid, const RmRecord& record)
+    WriteRecord(WType wtype, const std::string &tab_name, const Rid &rid, const RmRecord &record)
         : wtype_(wtype), tab_name_(tab_name), rid_(rid), record_(record) {}
 
     ~WriteRecord() = default;
 
-    inline RmRecord& GetRecord() { return record_; }
+    inline RmRecord &GetRecord() { return record_; }
 
-    inline Rid& GetRid() { return rid_; }
+    inline Rid &GetRid() { return rid_; }
 
-    inline WType& GetWriteType() { return wtype_; }
+    inline WType &GetWriteType() { return wtype_; }
 
-    inline std::string& GetTableName() { return tab_name_; }
+    inline std::string &GetTableName() { return tab_name_; }
 
    private:
     WType wtype_;
@@ -66,7 +66,7 @@ class WriteRecord {
 };
 
 /* 多粒度锁，加锁对象的类型，包括记录和表 */
-enum class LockDataType { TABLE = 0, RECORD = 1 };
+enum class LockDataType { TABLE = 0, RECORD = 1, GAP = 2 };
 
 /**
  * @description: 加锁对象的唯一标识
@@ -83,46 +83,70 @@ class LockDataId {
     }
 
     /* 行级锁 */
-    LockDataId(int fd, const Rid& rid, LockDataType type) {
+    LockDataId(int fd, const Rid &rid, LockDataType type) {
         assert(type == LockDataType::RECORD);
         fd_ = fd;
         rid_ = rid;
         type_ = type;
+        gap_left_inf_ = true;
+        gap_right_inf_ = true;
     }
 
-    inline int64_t Get() const {
-        if (type_ == LockDataType::TABLE) {
-            // fd_
-            return static_cast<int64_t>(fd_);
-        } else {
-            // RECORD:
-            // | type(1b) | fd(32b) | page_no(15b) | slot_no(16b) |
-            //
-            // IMPORTANT:
-            // - avoid signed left-shift UB
-            // - avoid negative page_no/slot_no (e.g. RM_NO_PAGE=-1 used as "supremum/gap" pseudo RID) polluting upper
-            // bits
-            uint64_t type_part = (static_cast<uint64_t>(type_) & 0x1ULL) << 63;
-            uint64_t fd_part = (static_cast<uint64_t>(static_cast<uint32_t>(fd_)) << 31);
-            uint64_t page_part = (static_cast<uint64_t>(static_cast<uint32_t>(rid_.page_no) & 0x7FFFU) << 16);
-            uint64_t slot_part = static_cast<uint64_t>(static_cast<uint32_t>(rid_.slot_no) & 0xFFFFU);
-            return static_cast<int64_t>(type_part | fd_part | page_part | slot_part);
-        }
+    /* 间隙锁（index key space gap） */
+    LockDataId(int index_fd, std::string left_key, std::string right_key, bool left_inf, bool right_inf,
+               LockDataType type) {
+        assert(type == LockDataType::GAP);
+        fd_ = index_fd;
+        rid_.page_no = -1;
+        rid_.slot_no = -1;
+        type_ = type;
+        gap_left_key_ = std::move(left_key);
+        gap_right_key_ = std::move(right_key);
+        gap_left_inf_ = left_inf;
+        gap_right_inf_ = right_inf;
     }
 
-    bool operator==(const LockDataId& other) const {
+    bool operator==(const LockDataId &other) const {
         if (type_ != other.type_) return false;
         if (fd_ != other.fd_) return false;
-        return rid_ == other.rid_;
+        if (type_ == LockDataType::TABLE) return true;
+        if (type_ == LockDataType::RECORD) return rid_ == other.rid_;
+        // GAP
+        return gap_left_inf_ == other.gap_left_inf_ && gap_right_inf_ == other.gap_right_inf_ &&
+               gap_left_key_ == other.gap_left_key_ && gap_right_key_ == other.gap_right_key_;
     }
     int fd_;
     Rid rid_;
     LockDataType type_;
+
+    // For GAP locks (fixed-length key bytes)
+    std::string gap_left_key_;
+    std::string gap_right_key_;
+    bool gap_left_inf_{true};
+    bool gap_right_inf_{true};
 };
 
 template <>
 struct std::hash<LockDataId> {
-    size_t operator()(const LockDataId& obj) const { return std::hash<int64_t>()(obj.Get()); }
+    size_t operator()(const LockDataId &obj) const {
+        size_t seed = 0;
+        auto hash_combine = [&](size_t v) {
+            // boost-like hash combine
+            seed ^= v + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+        };
+        hash_combine(std::hash<int>()(static_cast<int>(obj.type_)));
+        hash_combine(std::hash<int>()(obj.fd_));
+        if (obj.type_ == LockDataType::RECORD) {
+            hash_combine(std::hash<int>()(obj.rid_.page_no));
+            hash_combine(std::hash<int>()(obj.rid_.slot_no));
+        } else if (obj.type_ == LockDataType::GAP) {
+            hash_combine(std::hash<bool>()(obj.gap_left_inf_));
+            hash_combine(std::hash<bool>()(obj.gap_right_inf_));
+            hash_combine(std::hash<std::string>()(obj.gap_left_key_));
+            hash_combine(std::hash<std::string>()(obj.gap_right_key_));
+        }
+        return seed;
+    }
 };
 
 /* 事务回滚原因 */

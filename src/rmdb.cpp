@@ -148,7 +148,11 @@ void* client_handler(void* sock_fd) {
                     offset = str.length();
 
                     // 回滚事务
-                    txn_manager->abort(context->txn_, log_manager.get());
+                    try {
+                        txn_manager->abort(context->txn_, log_manager.get());
+                    } catch (...) {
+                        // best-effort rollback; avoid terminating the server thread
+                    }
                     std::cout << e.GetInfo() << std::endl;
 
                     std::fstream outfile;
@@ -169,6 +173,40 @@ void* client_handler(void* sock_fd) {
                     outfile.open("output.txt", std::ios::out | std::ios::app);
                     outfile << "failure\n";
                     outfile.close();
+
+                    // 单条语句事务在异常时也需要回滚，保证原子性
+                    if (context->txn_ != nullptr && context->txn_->get_txn_mode() == false) {
+                        try {
+                            txn_manager->abort(context->txn_, log_manager.get());
+                        } catch (...) {
+                            // best-effort rollback; avoid masking original error response
+                        }
+                    }
+                } catch (std::exception& e) {
+                    // Catch-all to avoid thread termination
+                    std::cerr << e.what() << std::endl;
+                    std::string str = "failure\n";
+                    memcpy(data_send, str.c_str(), str.length());
+                    data_send[str.length()] = '\0';
+                    offset = str.length();
+                    if (context->txn_ != nullptr && context->txn_->get_txn_mode() == false) {
+                        try {
+                            txn_manager->abort(context->txn_, log_manager.get());
+                        } catch (...) {
+                        }
+                    }
+                } catch (...) {
+                    // Catch-all to avoid thread termination
+                    std::string str = "failure\n";
+                    memcpy(data_send, str.c_str(), str.length());
+                    data_send[str.length()] = '\0';
+                    offset = str.length();
+                    if (context->txn_ != nullptr && context->txn_->get_txn_mode() == false) {
+                        try {
+                            txn_manager->abort(context->txn_, log_manager.get());
+                        } catch (...) {
+                        }
+                    }
                 }
             }
         }
@@ -182,7 +220,11 @@ void* client_handler(void* sock_fd) {
             break;
         }
         // 如果是单条语句，需要按照一个完整的事务来执行，所以执行完当前语句后，自动提交事务
-        if (context->txn_->get_txn_mode() == false) txn_manager->commit(context->txn_, context->log_mgr_);
+        if (context->txn_ != nullptr && context->txn_->get_txn_mode() == false &&
+            context->txn_->get_state() != TransactionState::ABORTED &&
+            context->txn_->get_state() != TransactionState::COMMITTED) {
+            txn_manager->commit(context->txn_, context->log_mgr_);
+        }
     }
 
     // Clear

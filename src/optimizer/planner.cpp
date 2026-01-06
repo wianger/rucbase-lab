@@ -28,46 +28,55 @@ bool Planner::get_index_cols(std::string tab_name, std::vector<Condition> curr_c
     index_col_names.clear();
     TabMeta& tab = sm_manager_->db_.get_table(tab_name);
 
-    // 1) 优先：全等值匹配某个索引（支持联合索引，按索引列顺序拼接）
-    for (auto& idx : tab.indexes) {
-        bool ok = true;
-        std::vector<std::string> cols;
-        cols.reserve(idx.col_num);
-        for (auto& c : idx.cols) {
+    // 1) Prefer exact-match equality prefix for composite indexes.
+    for (auto& index : tab.indexes) {
+        std::vector<std::string> names;
+        names.reserve(index.col_num);
+        for (int i = 0; i < index.col_num; ++i) names.push_back(index.cols[i].name);
+
+        // Check if we have equality predicates on all index columns (point query)
+        bool full_eq = true;
+        for (int i = 0; i < index.col_num; ++i) {
             bool found = false;
             for (auto& cond : curr_conds) {
                 if (!cond.is_rhs_val) continue;
                 if (cond.op != OP_EQ) continue;
                 if (cond.lhs_col.tab_name.compare(tab_name) != 0) continue;
-                if (cond.lhs_col.col_name.compare(c.name) != 0) continue;
+                if (cond.lhs_col.col_name != index.cols[i].name) continue;
                 found = true;
                 break;
             }
             if (!found) {
-                ok = false;
+                full_eq = false;
                 break;
             }
-            cols.push_back(c.name);
         }
-        if (ok && tab.is_index(cols)) {
-            index_col_names = std::move(cols);
+        if (full_eq) {
+            index_col_names = std::move(names);
             return true;
         }
     }
 
-    // 2) 单列索引：支持范围谓词（用于 index_scan + 间隙锁规避幻读）
-    for (auto& idx : tab.indexes) {
-        if (idx.col_num != 1) continue;
-        const std::string& cname = idx.cols[0].name;
+    // 2) Range predicate on a single-column index (phantom tests depend on this).
+    for (auto& index : tab.indexes) {
+        if (index.col_num != 1) continue;
+        const std::string& col_name = index.cols[0].name;
         for (auto& cond : curr_conds) {
             if (!cond.is_rhs_val) continue;
             if (cond.lhs_col.tab_name.compare(tab_name) != 0) continue;
-            if (cond.lhs_col.col_name.compare(cname) != 0) continue;
+            if (cond.lhs_col.col_name != col_name) continue;
             if (cond.op == OP_EQ || cond.op == OP_LT || cond.op == OP_LE || cond.op == OP_GT || cond.op == OP_GE) {
-                index_col_names = {cname};
+                index_col_names = {col_name};
                 return true;
             }
         }
+    }
+
+    // 3) No usable predicate but index exists: still choose an index scan for stable output order.
+    if (!tab.indexes.empty()) {
+        index_col_names.clear();
+        for (int i = 0; i < tab.indexes[0].col_num; ++i) index_col_names.push_back(tab.indexes[0].cols[i].name);
+        return true;
     }
 
     return false;

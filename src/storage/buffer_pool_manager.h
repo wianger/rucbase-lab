@@ -24,7 +24,6 @@ See the Mulan PSL v2 for more details. */
 #include "replacer/lru_replacer.h"
 #include "replacer/replacer.h"
 
-
 class BufferPoolManager {
    private:
     size_t pool_size_;  // buffer_pool中可容纳页面的个数，即帧的个数
@@ -35,9 +34,9 @@ class BufferPoolManager {
     DiskManager* disk_manager_;
     Replacer* replacer_;  // buffer_pool的置换策略，当前赛题中为LRU置换策略
     // Sharded synchronization
-    static constexpr size_t kShardCount = 64;              // power of two for fast masking
-    std::array<std::mutex, kShardCount> shard_latches_{};  // protect per-bucket page_table_ + page pin counters
-    std::mutex free_latch_;                                // protects free_list_ and victim selection path
+    static constexpr size_t kShardCount = 64;            // power of two for fast masking
+    std::array<std::mutex, kShardCount> shard_latches_;  // protect per-bucket page_table_ + page pin counters
+    std::mutex free_latch_;                              // protects free_list_ and victim selection path
 
     inline size_t shard_index(const PageId& pid) const { return std::hash<PageId>{}(pid) & (kShardCount - 1); }
 

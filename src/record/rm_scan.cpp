@@ -44,8 +44,10 @@ void RmScan::next() {
         int slot_no = Bitmap::next_bit(true, page_handle.bitmap, file_hdr.num_records_per_page, search_start);
         if (slot_no < file_hdr.num_records_per_page) {
             rid_ = Rid{page_no, slot_no};
+            file_handle_->buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
             return;
         }
+        file_handle_->buffer_pool_manager_->unpin_page(page_handle.page->get_page_id(), false);
     }
 
     rid_ = Rid{RM_NO_PAGE, RM_NO_PAGE};

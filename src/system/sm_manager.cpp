@@ -195,6 +195,15 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
  */
 void SmManager::drop_table(const std::string& tab_name, Context* context) {
     if (!db_.is_table(tab_name)) throw TableNotFoundError(tab_name);
+
+    // DDL: take table X lock to serialize with concurrent DML
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr) {
+        auto fh_it = fhs_.find(tab_name);
+        if (fh_it != fhs_.end() && fh_it->second != nullptr) {
+            context->lock_mgr_->lock_exclusive_on_table(context->txn_, fh_it->second->GetFd());
+        }
+    }
+
     rm_manager_->close_file(fhs_[tab_name].get());
     TabMeta& tab = db_.get_table(tab_name);
     for (auto& index : tab.indexes) {
@@ -218,6 +227,15 @@ void SmManager::drop_table(const std::string& tab_name, Context* context) {
  */
 void SmManager::create_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context) {
     if (!db_.is_table(tab_name)) throw TableNotFoundError(tab_name);
+
+    // DDL: take table X lock to serialize with concurrent DML
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr) {
+        auto fh_it = fhs_.find(tab_name);
+        if (fh_it != fhs_.end() && fh_it->second != nullptr) {
+            context->lock_mgr_->lock_exclusive_on_table(context->txn_, fh_it->second->GetFd());
+        }
+    }
+
     auto& tab = db_.get_table(tab_name);
     // check columns exist and build ColMeta list in given order
     std::vector<ColMeta> index_cols;
@@ -240,6 +258,34 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
         imeta.col_tot_len += c.len;
     }
     tab.indexes.push_back(imeta);
+
+    // Open index handle and keep it in SmManager
+    auto index_name = ix_manager_->get_index_name(tab_name, index_cols);
+    ihs_.erase(index_name);
+    ihs_.emplace(index_name, ix_manager_->open_index(tab_name, index_cols));
+
+    // Build index for existing tuples (create index on non-empty table)
+    {
+        auto fh_it = fhs_.find(tab_name);
+        if (fh_it != fhs_.end() && fh_it->second != nullptr) {
+            RmFileHandle* fh = fh_it->second.get();
+            IxIndexHandle* ih = ihs_.at(index_name).get();
+            for (RmScan scan(fh); !scan.is_end(); scan.next()) {
+                Rid rid = scan.rid();
+                auto rec = fh->get_record(rid, context);
+                // build composite key in index column order
+                std::string key;
+                key.resize(imeta.col_tot_len);
+                int offset = 0;
+                for (int i = 0; i < imeta.col_num; ++i) {
+                    const auto& col = index_cols[i];
+                    memcpy(key.data() + offset, rec->data + col.offset, col.len);
+                    offset += col.len;
+                }
+                ih->insert_entry(key.data(), rid, context == nullptr ? nullptr : context->txn_);
+            }
+        }
+    }
     flush_meta();
 
     // 打开并缓存索引句柄（后续 DML 需要立即使用）
@@ -272,6 +318,15 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
  */
 void SmManager::drop_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context) {
     if (!db_.is_table(tab_name)) throw TableNotFoundError(tab_name);
+
+    // DDL: take table X lock to serialize with concurrent DML
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr) {
+        auto fh_it = fhs_.find(tab_name);
+        if (fh_it != fhs_.end() && fh_it->second != nullptr) {
+            context->lock_mgr_->lock_exclusive_on_table(context->txn_, fh_it->second->GetFd());
+        }
+    }
+
     auto& tab = db_.get_table(tab_name);
     auto index_it = tab.get_index_meta(col_names);
     ix_manager_->close_index(ihs_[ix_manager_->get_index_name(tab_name, col_names)].get());
