@@ -53,10 +53,14 @@ public:
         if(txn_id == INVALID_TXN_ID) return nullptr;
         
         std::unique_lock<std::mutex> lock(latch_);
-        assert(TransactionManager::txn_map.find(txn_id) != TransactionManager::txn_map.end());
-        auto *res = TransactionManager::txn_map[txn_id];
+        auto it = TransactionManager::txn_map.find(txn_id);
+        if (it == TransactionManager::txn_map.end()) {
+            return nullptr;
+        }
+        auto *res = it->second;
         lock.unlock();
-        assert(res != nullptr);
+        if (res == nullptr) return nullptr;
+        // Each client connection is handled by one thread; this guards against cross-thread misuse.
         assert(res->get_thread_id() == std::this_thread::get_id());
 
         return res;

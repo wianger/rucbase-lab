@@ -65,8 +65,8 @@ class WriteRecord {
     RmRecord record_;
 };
 
-/* 多粒度锁，加锁对象的类型，包括记录和表 */
-enum class LockDataType { TABLE = 0, RECORD = 1 };
+/* 多粒度锁，加锁对象的类型，包括记录、表、以及索引间隙（next-key/gap） */
+enum class LockDataType { TABLE = 0, RECORD = 1, GAP = 2 };
 
 /**
  * @description: 加锁对象的唯一标识
@@ -90,30 +90,48 @@ class LockDataId {
         type_ = type;
     }
 
-    inline int64_t Get() const {
+    /* 间隙锁（索引级）：用右边界标识一个 gap（gap-before-right_key），right_key 的内容由上层序列化到 gap_key_ */
+    LockDataId(int index_fd, const std::string &gap_key) {
+        fd_ = index_fd;
+        rid_.page_no = -1;
+        rid_.slot_no = -1;
+        type_ = LockDataType::GAP;
+        gap_key_ = gap_key;
+    }
+
+    inline uint64_t Get() const {
+        // Encode into a stable 64-bit integer without UB:
+        // [63..62]=type(2 bits) [61..48]=fd(14 bits) [47..16]=payload(32 bits) [15..0]=payload(16 bits)
+        const uint64_t type_bits = static_cast<uint64_t>(type_) & 0x3ull;
+        const uint64_t fd_bits = static_cast<uint64_t>(fd_) & 0x3fffull;  // fd <= 8192 in DiskManager
         if (type_ == LockDataType::TABLE) {
-            // fd_
-            return static_cast<int64_t>(fd_);
-        } else {
-            // fd_, rid_.page_no, rid.slot_no
-            return ((static_cast<int64_t>(type_)) << 63) | ((static_cast<int64_t>(fd_)) << 31) |
-                   ((static_cast<int64_t>(rid_.page_no)) << 16) | rid_.slot_no;
+            return (type_bits << 62) | (fd_bits << 48);
         }
+        if (type_ == LockDataType::RECORD) {
+            const uint64_t page_bits = static_cast<uint64_t>(static_cast<uint32_t>(rid_.page_no));
+            const uint64_t slot_bits = static_cast<uint64_t>(static_cast<uint16_t>(rid_.slot_no));
+            return (type_bits << 62) | (fd_bits << 48) | (page_bits << 16) | slot_bits;
+        }
+        // GAP
+        const uint64_t h32 = static_cast<uint64_t>(std::hash<std::string>()(gap_key_) & 0xffffffffull);
+        return (type_bits << 62) | (fd_bits << 48) | (h32 << 16);
     }
 
     bool operator==(const LockDataId &other) const {
         if (type_ != other.type_) return false;
         if (fd_ != other.fd_) return false;
+        if (type_ == LockDataType::GAP) return gap_key_ == other.gap_key_;
         return rid_ == other.rid_;
     }
     int fd_;
     Rid rid_;
     LockDataType type_;
+    std::string gap_key_;
 };
 
 template <>
 struct std::hash<LockDataId> {
-    size_t operator()(const LockDataId &obj) const { return std::hash<int64_t>()(obj.Get()); }
+    size_t operator()(const LockDataId &obj) const { return std::hash<uint64_t>()(obj.Get()); }
 };
 
 /* 事务回滚原因 */

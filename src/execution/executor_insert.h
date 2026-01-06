@@ -52,13 +52,19 @@ class InsertExecutor : public AbstractExecutor {
         for (size_t i = 0; i < tab_.indexes.size(); ++i) {
             auto& index = tab_.indexes[i];
             auto ih = sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-            char* key = new char[index.col_tot_len];
+            std::unique_ptr<char[]> key = std::make_unique<char[]>(index.col_tot_len);
             int offset = 0;
-            for (size_t i = 0; i < index.col_num; ++i) {
-                memcpy(key + offset, rec.data + index.cols[i].offset, index.cols[i].len);
-                offset += index.cols[i].len;
+            for (int j = 0; j < index.col_num; ++j) {
+                memcpy(key.get() + offset, rec.data + index.cols[j].offset, index.cols[j].len);
+                offset += index.cols[j].len;
             }
-            ih->insert_entry(key, rid_, context_->txn_);
+            // Insert intention on target gap (InnoDB-style)
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+                Iid right = ih->lower_bound(key.get());
+                std::string gap_key = ih->get_gap_key(right);
+                context_->lock_mgr_->lock_IX_on_gap(context_->txn_, ih->GetFd(), gap_key);
+            }
+            ih->insert_entry(key.get(), rid_, context_->txn_);
         }
         return nullptr;
     }

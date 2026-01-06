@@ -87,6 +87,10 @@ class SeqScanExecutor : public AbstractExecutor {
      *
      */
     void beginTuple() override {
+        // No usable index: use table S lock to prevent phantoms under serializable isolation.
+        if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+            context_->lock_mgr_->lock_shared_on_table(context_->txn_, fh_->GetFd());
+        }
         scan_ = std::make_unique<RmScan>(fh_);
         checkCondition();
     }

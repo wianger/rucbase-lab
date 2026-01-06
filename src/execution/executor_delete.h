@@ -40,17 +40,22 @@ class DeleteExecutor : public AbstractExecutor {
 
     std::unique_ptr<RmRecord> Next() override {
         for (const auto& rid : rids_) {
+            // Acquire X on target record before touching indexes (avoid partial index updates on no-wait abort).
+            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
+                context_->lock_mgr_->lock_IX_on_table(context_->txn_, fh_->GetFd());
+                context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, fh_->GetFd());
+            }
             auto rec = fh_->get_record(rid, context_);
             for (auto index : tab_.indexes) {
                 auto ih =
                     sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                char* key = new char[index.col_tot_len];
+                std::unique_ptr<char[]> key = std::make_unique<char[]>(index.col_tot_len);
                 int offset = 0;
-                for (size_t i = 0; i < index.col_num; ++i) {
-                    memcpy(key + offset, rec->data + index.cols[i].offset, index.cols[i].len);
-                    offset += index.cols[i].len;
+                for (int j = 0; j < index.col_num; ++j) {
+                    memcpy(key.get() + offset, rec->data + index.cols[j].offset, index.cols[j].len);
+                    offset += index.cols[j].len;
                 }
-                ih->delete_entry(key, context_->txn_);
+                ih->delete_entry(key.get(), context_->txn_);
             }
             fh_->delete_record(rid, context_);
         }

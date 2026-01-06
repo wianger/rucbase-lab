@@ -17,6 +17,7 @@ See the Mulan PSL v2 for more details. */
 
 #include "index/ix.h"
 #include "record/rm.h"
+#include "record/rm_scan.h"
 #include "record_printer.h"
 
 /**
@@ -35,10 +36,8 @@ bool SmManager::is_dir(const std::string& db_name) {
  */
 void SmManager::create_db(const std::string& db_name) {
     if (is_dir(db_name)) throw DatabaseExistsError(db_name);
-    // 为数据库创建一个子目录
-    std::string cmd = "mkdir " + db_name;
-    if (system(cmd.c_str()) < 0)  // 创建一个名为db_name的目录
-        throw UnixError();
+    // 为数据库创建一个子目录（避免 system()）
+    disk_manager_->create_dir(db_name);
     if (chdir(db_name.c_str()) < 0)  // 进入名为db_name的目录
         throw UnixError();
     // 创建系统目录
@@ -66,8 +65,8 @@ void SmManager::create_db(const std::string& db_name) {
  */
 void SmManager::drop_db(const std::string& db_name) {
     if (!is_dir(db_name)) throw DatabaseNotFoundError(db_name);
-    std::string cmd = "rm -r " + db_name;
-    if (system(cmd.c_str()) < 0) throw UnixError();
+    // avoid system("rm -r ...")
+    disk_manager_->destroy_dir(db_name);
 }
 
 /**
@@ -185,6 +184,12 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
     // fhs_[tab_name] = rm_manager_->open_file(tab_name);
     fhs_.emplace(tab_name, rm_manager_->open_file(tab_name));
 
+    // DDL should take table X lock (best-effort; mainly for concurrent DDL/DML safety).
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr) {
+        int fd = fhs_.at(tab_name)->GetFd();
+        context->lock_mgr_->lock_exclusive_on_table(context->txn_, fd);
+    }
+
     flush_meta();
 }
 
@@ -195,6 +200,10 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
  */
 void SmManager::drop_table(const std::string& tab_name, Context* context) {
     if (!db_.is_table(tab_name)) throw TableNotFoundError(tab_name);
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr) {
+        int fd = fhs_.at(tab_name)->GetFd();
+        context->lock_mgr_->lock_exclusive_on_table(context->txn_, fd);
+    }
     rm_manager_->close_file(fhs_[tab_name].get());
     TabMeta& tab = db_.get_table(tab_name);
     for (auto& index : tab.indexes) {
@@ -218,6 +227,10 @@ void SmManager::drop_table(const std::string& tab_name, Context* context) {
  */
 void SmManager::create_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context) {
     if (!db_.is_table(tab_name)) throw TableNotFoundError(tab_name);
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr) {
+        int fd = fhs_.at(tab_name)->GetFd();
+        context->lock_mgr_->lock_exclusive_on_table(context->txn_, fd);
+    }
     auto& tab = db_.get_table(tab_name);
     // check columns exist and build ColMeta list in given order
     std::vector<ColMeta> index_cols;
@@ -230,7 +243,12 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
     if (tab.is_index(col_names)) throw IndexExistsError(tab_name, col_names);
     // create physical index file
     ix_manager_->create_index(tab_name, index_cols);
-    // update metadata
+
+    // Open and register index handle for subsequent DML in the same session.
+    auto ix_name = ix_manager_->get_index_name(tab_name, index_cols);
+    ihs_.emplace(ix_name, ix_manager_->open_index(tab_name, index_cols));
+
+    // Build index meta (will be persisted after backfill succeeds)
     IndexMeta imeta;
     imeta.tab_name = tab_name;
     imeta.col_num = static_cast<int>(index_cols.size());
@@ -239,6 +257,26 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
         imeta.cols.push_back(c);
         imeta.col_tot_len += c.len;
     }
+
+    // Backfill: scan existing records and insert into index.
+    {
+        auto fh = fhs_.at(tab_name).get();
+        auto ih = ihs_.at(ix_name).get();
+        RmScan scan(fh);
+        for (; !scan.is_end(); scan.next()) {
+            Rid rid = scan.rid();
+            auto rec = fh->get_record(rid, nullptr);
+            std::unique_ptr<char[]> key = std::make_unique<char[]>(imeta.col_tot_len);
+            int offset = 0;
+            for (int i = 0; i < imeta.col_num; ++i) {
+                memcpy(key.get() + offset, rec->data + imeta.cols[i].offset, imeta.cols[i].len);
+                offset += imeta.cols[i].len;
+            }
+            ih->insert_entry(key.get(), rid, context ? context->txn_ : nullptr);
+        }
+    }
+
+    // update metadata and persist
     tab.indexes.push_back(imeta);
     flush_meta();
 }
@@ -251,6 +289,10 @@ void SmManager::create_index(const std::string& tab_name, const std::vector<std:
  */
 void SmManager::drop_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context) {
     if (!db_.is_table(tab_name)) throw TableNotFoundError(tab_name);
+    if (context != nullptr && context->txn_ != nullptr && context->lock_mgr_ != nullptr) {
+        int fd = fhs_.at(tab_name)->GetFd();
+        context->lock_mgr_->lock_exclusive_on_table(context->txn_, fd);
+    }
     auto& tab = db_.get_table(tab_name);
     auto index_it = tab.get_index_meta(col_names);
     ix_manager_->close_index(ihs_[ix_manager_->get_index_name(tab_name, col_names)].get());

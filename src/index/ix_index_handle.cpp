@@ -744,6 +744,53 @@ Iid IxIndexHandle::leaf_begin() const {
     return iid;
 }
 
+std::string IxIndexHandle::get_gap_key(const Iid& iid) const {
+    // Supremum sentinel: length differs from real keys (col_tot_len_) to avoid collision with real key bytes.
+    auto make_supremum = [&]() -> std::string {
+        return std::string("\xFF", 1) + std::string(file_hdr_->col_tot_len_, '\xFF');
+    };
+
+    if (iid.page_no == IX_NO_PAGE) return make_supremum();
+
+    // Fetch current leaf.
+    Page* page = buffer_pool_manager_->fetch_page(PageId{fd_, iid.page_no});
+    page->r_latch();
+    IxNodeHandle node(file_hdr_, page);
+    assert(node.is_leaf_page());
+
+    // If iid points to an existing key, use it as the right boundary.
+    if (iid.slot_no >= 0 && iid.slot_no < node.get_size()) {
+        std::string key(node.get_key(iid.slot_no), file_hdr_->col_tot_len_);
+        page->r_unlatch();
+        buffer_pool_manager_->unpin_page(page->get_page_id(), false);
+        return key;
+    }
+
+    // iid at end of this leaf: the right boundary is the first key of next leaf; if none, use supremum.
+    page_id_t cur_leaf = node.get_page_no();
+    page_id_t next_leaf = node.get_next_leaf();
+    page->r_unlatch();
+    buffer_pool_manager_->unpin_page(page->get_page_id(), false);
+
+    if (cur_leaf == file_hdr_->last_leaf_) {
+        return make_supremum();
+    }
+
+    Page* next_page = buffer_pool_manager_->fetch_page(PageId{fd_, next_leaf});
+    next_page->r_latch();
+    IxNodeHandle next_node(file_hdr_, next_page);
+    assert(next_node.is_leaf_page());
+    std::string key;
+    if (next_node.get_size() > 0) {
+        key.assign(next_node.get_key(0), file_hdr_->col_tot_len_);
+    } else {
+        key = make_supremum();
+    }
+    next_page->r_unlatch();
+    buffer_pool_manager_->unpin_page(next_page->get_page_id(), false);
+    return key;
+}
+
 /**
  * @brief 获取一个指定结点
  *
