@@ -1,5 +1,8 @@
 #undef NDEBUG
 
+#include <filesystem>
+#include <sstream>
+
 #define private public
 #include "record/rm.h"
 #undef private  // for use private variables in "rm.h"

@@ -1,7 +1,9 @@
 #include <chrono>  // NOLINT
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <random>  // for std::default_random_engine
+#include <sstream>
 #include <thread>  // NOLINT
 
 #include "gtest/gtest.h"

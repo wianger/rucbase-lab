@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <random>  // for std::default_random_engine
+#include <sstream>
 
 #include "gtest/gtest.h"
 
