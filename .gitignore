@@ -29,6 +29,3 @@ __pycache__/
 *.zip
 
 deps/
-.cache/
-BPlusTreeInsertTest_db/
-BPlusTreeConcurrentTest_db/

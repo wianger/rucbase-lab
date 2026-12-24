@@ -19,14 +19,14 @@ class DeleteExecutor : public AbstractExecutor {
    private:
     TabMeta tab_;                   // 表的元数据
     std::vector<Condition> conds_;  // delete的条件
-    RmFileHandle* fh_;              // 表的数据文件句柄
+    RmFileHandle *fh_;              // 表的数据文件句柄
     std::vector<Rid> rids_;         // 需要删除的记录的位置
     std::string tab_name_;          // 表名称
-    SmManager* sm_manager_;
+    SmManager *sm_manager_;
 
    public:
-    DeleteExecutor(SmManager* sm_manager, const std::string& tab_name, std::vector<Condition> conds,
-                   std::vector<Rid> rids, Context* context) {
+    DeleteExecutor(SmManager *sm_manager, const std::string &tab_name, std::vector<Condition> conds,
+                   std::vector<Rid> rids, Context *context) {
         sm_manager_ = sm_manager;
         tab_name_ = tab_name;
         tab_ = sm_manager_->db_.get_table(tab_name);
@@ -36,31 +36,9 @@ class DeleteExecutor : public AbstractExecutor {
         context_ = context;
     }
 
-    std::string getType() override { return "Delete"; };
-
     std::unique_ptr<RmRecord> Next() override {
-        for (const auto& rid : rids_) {
-            // Acquire X on target record before touching indexes (avoid partial index updates on no-wait abort).
-            if (context_ != nullptr && context_->txn_ != nullptr && context_->lock_mgr_ != nullptr) {
-                context_->lock_mgr_->lock_IX_on_table(context_->txn_, fh_->GetFd());
-                context_->lock_mgr_->lock_exclusive_on_record(context_->txn_, rid, fh_->GetFd());
-            }
-            auto rec = fh_->get_record(rid, context_);
-            for (auto index : tab_.indexes) {
-                auto ih =
-                    sm_manager_->ihs_.at(sm_manager_->get_ix_manager()->get_index_name(tab_name_, index.cols)).get();
-                std::unique_ptr<char[]> key = std::make_unique<char[]>(index.col_tot_len);
-                int offset = 0;
-                for (int j = 0; j < index.col_num; ++j) {
-                    memcpy(key.get() + offset, rec->data + index.cols[j].offset, index.cols[j].len);
-                    offset += index.cols[j].len;
-                }
-                ih->delete_entry(key.get(), context_->txn_);
-            }
-            fh_->delete_record(rid, context_);
-        }
         return nullptr;
     }
 
-    Rid& rid() override { return _abstract_rid; }
+    Rid &rid() override { return _abstract_rid; }
 };

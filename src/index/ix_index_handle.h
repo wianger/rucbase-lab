@@ -17,16 +17,16 @@ enum class Operation { FIND = 0, INSERT, DELETE };  // 三种操作：查找、�
 
 static const bool binary_search = false;
 
-inline int ix_compare(const char* a, const char* b, ColType type, int col_len) {
+inline int ix_compare(const char *a, const char *b, ColType type, int col_len) {
     switch (type) {
         case TYPE_INT: {
-            int ia = *(int*)a;
-            int ib = *(int*)b;
+            int ia = *(int *)a;
+            int ib = *(int *)b;
             return (ia < ib) ? -1 : ((ia > ib) ? 1 : 0);
         }
         case TYPE_FLOAT: {
-            float fa = *(float*)a;
-            float fb = *(float*)b;
+            float fa = *(float *)a;
+            float fb = *(float *)b;
             return (fa < fb) ? -1 : ((fa > fb) ? 1 : 0);
         }
         case TYPE_STRING:
@@ -36,12 +36,11 @@ inline int ix_compare(const char* a, const char* b, ColType type, int col_len) {
     }
 }
 
-inline int ix_compare(const char* a, const char* b, const std::vector<ColType>& col_types,
-                      const std::vector<int>& col_lens) {
+inline int ix_compare(const char* a, const char* b, const std::vector<ColType>& col_types, const std::vector<int>& col_lens) {
     int offset = 0;
-    for (size_t i = 0; i < col_types.size(); ++i) {
+    for(size_t i = 0; i < col_types.size(); ++i) {
         int res = ix_compare(a + offset, b + offset, col_types[i], col_lens[i]);
-        if (res != 0) return res;
+        if(res != 0) return res;
         offset += col_lens[i];
     }
     return 0;
@@ -53,19 +52,19 @@ class IxNodeHandle {
     friend class IxScan;
 
    private:
-    const IxFileHdr* file_hdr;  // 节点所在文件的头部信息
-    Page* page;                 // 存储节点的页面
-    IxPageHdr* page_hdr;        // page->data的第一部分，指针指向首地址，长度为sizeof(IxPageHdr)
-    char* keys;  // page->data的第二部分，指针指向首地址，长度为file_hdr->keys_size，每个key的长度为file_hdr->col_len
-    Rid* rids;   // page->data的第三部分，指针指向首地址
+    const IxFileHdr *file_hdr;      // 节点所在文件的头部信息
+    Page *page;                     // 存储节点的页面
+    IxPageHdr *page_hdr;            // page->data的第一部分，指针指向首地址，长度为sizeof(IxPageHdr)
+    char *keys;                     // page->data的第二部分，指针指向首地址，长度为file_hdr->keys_size，每个key的长度为file_hdr->col_len
+    Rid *rids;                      // page->data的第三部分，指针指向首地址
 
    public:
     IxNodeHandle() = default;
 
-    IxNodeHandle(const IxFileHdr* file_hdr_, Page* page_) : file_hdr(file_hdr_), page(page_) {
-        page_hdr = reinterpret_cast<IxPageHdr*>(page->get_data());
+    IxNodeHandle(const IxFileHdr *file_hdr_, Page *page_) : file_hdr(file_hdr_), page(page_) {
+        page_hdr = reinterpret_cast<IxPageHdr *>(page->get_data());
         keys = page->get_data() + sizeof(IxPageHdr);
-        rids = reinterpret_cast<Rid*>(keys + file_hdr->keys_size_);
+        rids = reinterpret_cast<Rid *>(keys + file_hdr->keys_size_);
     }
 
     int get_size() { return page_hdr->num_key; }
@@ -76,7 +75,7 @@ class IxNodeHandle {
 
     int get_min_size() { return get_max_size() / 2; }
 
-    int key_at(int i) { return *(int*)get_key(i); }
+    int key_at(int i) { return *(int *)get_key(i); }
 
     /* 得到第i个孩子结点的page_no */
     page_id_t value_at(int i) { return get_rid(i)->page_no; }
@@ -101,34 +100,32 @@ class IxNodeHandle {
 
     void set_parent_page_no(page_id_t parent) { page_hdr->parent = parent; }
 
-    char* get_key(int key_idx) const { return keys + key_idx * file_hdr->col_tot_len_; }
+    char *get_key(int key_idx) const { return keys + key_idx * file_hdr->col_tot_len_; }
 
-    Rid* get_rid(int rid_idx) const { return &rids[rid_idx]; }
+    Rid *get_rid(int rid_idx) const { return &rids[rid_idx]; }
 
-    void set_key(int key_idx, const char* key) {
-        memcpy(keys + key_idx * file_hdr->col_tot_len_, key, file_hdr->col_tot_len_);
-    }
+    void set_key(int key_idx, const char *key) { memcpy(keys + key_idx * file_hdr->col_tot_len_, key, file_hdr->col_tot_len_); }
 
-    void set_rid(int rid_idx, const Rid& rid) { rids[rid_idx] = rid; }
+    void set_rid(int rid_idx, const Rid &rid) { rids[rid_idx] = rid; }
 
-    int lower_bound(const char* target) const;
+    int lower_bound(const char *target) const;
 
-    int upper_bound(const char* target) const;
+    int upper_bound(const char *target) const;
 
-    void insert_pairs(int pos, const char* key, const Rid* rid, int n);
+    void insert_pairs(int pos, const char *key, const Rid *rid, int n);
 
-    page_id_t internal_lookup(const char* key);
+    page_id_t internal_lookup(const char *key);
 
-    bool leaf_lookup(const char* key, Rid** value);
+    bool leaf_lookup(const char *key, Rid **value);
 
-    int insert(const char* key, const Rid& value);
+    int insert(const char *key, const Rid &value);
 
     // 用于在结点中的指定位置插入单个键值对
-    void insert_pair(int pos, const char* key, const Rid& rid) { insert_pairs(pos, key, &rid, 1); }
+    void insert_pair(int pos, const char *key, const Rid &rid) { insert_pairs(pos, key, &rid, 1); }
 
     void erase_pair(int pos);
 
-    int remove(const char* key);
+    int remove(const char *key);
 
     /**
      * @brief used in internal node to remove the last key in root node, and return the last child
@@ -148,7 +145,7 @@ class IxNodeHandle {
      * @param child
      * @return int
      */
-    int find_child(IxNodeHandle* child) {
+    int find_child(IxNodeHandle *child) {
         int rid_idx;
         for (rid_idx = 0; rid_idx < page_hdr->num_key; rid_idx++) {
             if (get_rid(rid_idx)->page_no == child->get_page_no()) {
@@ -166,65 +163,47 @@ class IxIndexHandle {
     friend class IxManager;
 
    private:
-    DiskManager* disk_manager_;
-    BufferPoolManager* buffer_pool_manager_;
-    int fd_;               // 存储B+树的文件
-    IxFileHdr* file_hdr_;  // 存了root_page，但其初始化为2（第0页存FILE_HDR_PAGE，第1页存LEAF_HEADER_PAGE）
+    DiskManager *disk_manager_;
+    BufferPoolManager *buffer_pool_manager_;
+    int fd_;                                    // 存储B+树的文件
+    IxFileHdr* file_hdr_;                       // 存了root_page，但其初始化为2（第0页存FILE_HDR_PAGE，第1页存LEAF_HEADER_PAGE）
     std::mutex root_latch_;
 
    public:
-    IxIndexHandle(DiskManager* disk_manager, BufferPoolManager* buffer_pool_manager, int fd);
-
-    // Expose underlying fd for lock manager (gap locks are indexed by index fd).
-    int GetFd() const { return fd_; }
-
-    /**
-     * @brief Build a stable "right boundary key" identifier for the gap that is immediately before the given iid.
-     * If iid points to a concrete key (slot_no < size), returns that key bytes.
-     * If iid points to the end of a leaf, returns the first key of next leaf; if this is the last leaf, returns a
-     * supremum sentinel.
-     */
-    std::string get_gap_key(const Iid& iid) const;
+    IxIndexHandle(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager, int fd);
 
     // for search
-    bool get_value(const char* key, std::vector<Rid>* result, Transaction* transaction);
+    bool get_value(const char *key, std::vector<Rid> *result, Transaction *transaction);
 
-    std::pair<IxNodeHandle*, bool> find_leaf_page(const char* key, Operation operation, Transaction* transaction,
-                                                  bool find_first = false);
+    std::pair<IxNodeHandle *, bool> find_leaf_page(const char *key, Operation operation, Transaction *transaction,
+                                                 bool find_first = false);
 
     // for insert
-    page_id_t insert_entry(const char* key, const Rid& value, Transaction* transaction);
+    page_id_t insert_entry(const char *key, const Rid &value, Transaction *transaction);
 
-    IxNodeHandle* split(IxNodeHandle* node);
+    IxNodeHandle *split(IxNodeHandle *node);
 
-    void insert_into_parent(IxNodeHandle* old_node, const char* key, IxNodeHandle* new_node, Transaction* transaction);
+    void insert_into_parent(IxNodeHandle *old_node, const char *key, IxNodeHandle *new_node, Transaction *transaction);
 
     // for delete
-    bool delete_entry(const char* key, Transaction* transaction);
+    bool delete_entry(const char *key, Transaction *transaction);
 
-    bool coalesce_or_redistribute(IxNodeHandle* node, Transaction* transaction = nullptr,
-                                  bool* root_is_latched = nullptr);
-    bool adjust_root(IxNodeHandle* old_root_node);
+    bool coalesce_or_redistribute(IxNodeHandle *node, Transaction *transaction = nullptr,
+                                bool *root_is_latched = nullptr);
+    bool adjust_root(IxNodeHandle *old_root_node);
 
-    void redistribute(IxNodeHandle* neighbor_node, IxNodeHandle* node, IxNodeHandle* parent, int index);
+    void redistribute(IxNodeHandle *neighbor_node, IxNodeHandle *node, IxNodeHandle *parent, int index);
 
-    bool coalesce(IxNodeHandle** neighbor_node, IxNodeHandle** node, IxNodeHandle** parent, int index,
-                  Transaction* transaction, bool* root_is_latched);
+    bool coalesce(IxNodeHandle **neighbor_node, IxNodeHandle **node, IxNodeHandle **parent, int index,
+                  Transaction *transaction, bool *root_is_latched);
 
-    Iid lower_bound(const char* key);
+    Iid lower_bound(const char *key);
 
-    Iid upper_bound(const char* key);
+    Iid upper_bound(const char *key);
 
     Iid leaf_end() const;
 
     Iid leaf_begin() const;
-
-    // Helpers for range / next-key locking
-    int get_fd() const { return fd_; }
-    int key_size() const { return file_hdr_->col_tot_len_; }
-    bool get_key(const Iid& iid, std::string* key) const;
-    // Get predecessor key of iid position (iid can be end position). Return false if -inf.
-    bool get_prev_key(const Iid& iid, std::string* key) const;
 
    private:
     // 辅助函数
@@ -233,24 +212,19 @@ class IxIndexHandle {
     bool is_empty() const { return file_hdr_->root_page_ == IX_NO_PAGE; }
 
     // for get/create node
-    IxNodeHandle* fetch_node(int page_no) const;
+    IxNodeHandle *fetch_node(int page_no) const;
 
-    IxNodeHandle* create_node();
+    IxNodeHandle *create_node();
 
     // for maintain data structure
-    void maintain_parent(IxNodeHandle* node);
+    void maintain_parent(IxNodeHandle *node);
 
-    void erase_leaf(IxNodeHandle* leaf);
+    void erase_leaf(IxNodeHandle *leaf);
 
-    void release_node_handle(IxNodeHandle& node);
+    void release_node_handle(IxNodeHandle &node);
 
-    void maintain_child(IxNodeHandle* node, int child_idx);
+    void maintain_child(IxNodeHandle *node, int child_idx);
 
     // for index test
-    Rid get_rid(const Iid& iid) const;
-
-    // Concurrency helpers (crabbing)
-    bool is_safe(IxNodeHandle* node, Operation op, const char* key);
-    void release_txn_ancestors(Transaction* transaction, bool is_write);
-    void release_txn_latches(Transaction* transaction, bool is_write);
+    Rid get_rid(const Iid &iid) const;
 };

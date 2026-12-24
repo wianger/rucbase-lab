@@ -1,8 +1,5 @@
 #undef NDEBUG
 
-#include <filesystem>
-#include <sstream>
-
 #define private public
 #include "record/rm.h"
 #undef private  // for use private variables in "rm.h"
@@ -16,29 +13,29 @@
 #include "gtest/gtest.h"
 #define BUFFER_LENGTH 8192
 
-void rand_buf(int size, char* out_buf) {
+void rand_buf(int size, char *out_buf) {
     for (int i = 0; i < size; i++) {
         out_buf[i] = rand() & 0xff;
     }
 }
 
 struct rid_hash_t {
-    size_t operator()(const Rid& rid) const { return (rid.page_no << 16) | rid.slot_no; }
+    size_t operator()(const Rid &rid) const { return (rid.page_no << 16) | rid.slot_no; }
 };
 
 struct rid_equal_t {
-    bool operator()(const Rid& x, const Rid& y) const { return x.page_no == y.page_no && x.slot_no == y.slot_no; }
+    bool operator()(const Rid &x, const Rid &y) const { return x.page_no == y.page_no && x.slot_no == y.slot_no; }
 };
 
-void check_equal(const RmFileHandle* file_handle,
-                 const std::unordered_map<Rid, std::string, rid_hash_t, rid_equal_t>& mock) {
-    char* result = new char[BUFFER_LENGTH];
+void check_equal(const RmFileHandle *file_handle,
+                 const std::unordered_map<Rid, std::string, rid_hash_t, rid_equal_t> &mock) {
+    char *result = new char[BUFFER_LENGTH];
     int offset = 0;
-    Context* context = new Context(nullptr, nullptr, nullptr, result, &offset);
+    Context *context = new Context(nullptr, nullptr, nullptr, result, &offset);
     // Test all records
-    for (auto& entry : mock) {
+    for (auto &entry : mock) {
         Rid rid = entry.first;
-        auto mock_buf = (char*)entry.second.c_str();
+        auto mock_buf = (char *)entry.second.c_str();
         auto rec = file_handle->get_record(rid, context);
         assert(memcmp(mock_buf, rec->data, file_handle->file_hdr_.record_size) == 0);
     }
@@ -62,7 +59,7 @@ void check_equal(const RmFileHandle* file_handle,
 }
 
 // std::cout can call this, for example: std::cout << rid
-std::ostream& operator<<(std::ostream& os, const Rid& rid) {
+std::ostream &operator<<(std::ostream &os, const Rid &rid) {
     return os << '(' << rid.page_no << ", " << rid.slot_no << ')';
 }
 
@@ -73,9 +70,9 @@ std::ostream& operator<<(std::ostream& os, const Rid& rid) {
 TEST(RecordManagerTest, SimpleTest) {
     srand((unsigned)time(nullptr));
 
-    char* result = new char[BUFFER_LENGTH];
+    char *result = new char[BUFFER_LENGTH];
     int offset = 0;
-    Context* context = new Context(nullptr, nullptr, nullptr, result, &offset);
+    Context *context = new Context(nullptr, nullptr, nullptr, result, &offset);
 
     // 创建RmManager类的对象rm_manager
     auto disk_manager = std::make_unique<DiskManager>();
@@ -129,7 +126,7 @@ TEST(RecordManagerTest, SimpleTest) {
         if (mock.empty() || dice < insert_prob) {
             rand_buf(file_handle->file_hdr_.record_size, write_buf);
             Rid rid = file_handle->insert_record(write_buf, context);
-            mock[rid] = std::string((char*)write_buf, file_handle->file_hdr_.record_size);
+            mock[rid] = std::string((char *)write_buf, file_handle->file_hdr_.record_size);
             add_cnt++;
             //            std::cout << "insert " << rid << '\n'; // operator<<(cout,rid)
         } else {
@@ -144,7 +141,7 @@ TEST(RecordManagerTest, SimpleTest) {
                 // update
                 rand_buf(file_handle->file_hdr_.record_size, write_buf);
                 file_handle->update_record(rid, write_buf, context);
-                mock[rid] = std::string((char*)write_buf, file_handle->file_hdr_.record_size);
+                mock[rid] = std::string((char *)write_buf, file_handle->file_hdr_.record_size);
                 upd_cnt++;
                 //                std::cout << "update " << rid << '\n';
             } else {

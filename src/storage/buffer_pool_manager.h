@@ -12,10 +12,8 @@ See the Mulan PSL v2 for more details. */
 #include <fcntl.h>
 #include <unistd.h>
 
-#include <array>
 #include <cassert>
 #include <list>
-#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -27,31 +25,19 @@ See the Mulan PSL v2 for more details. */
 
 class BufferPoolManager {
    private:
-    size_t pool_size_;  // buffer_pool中可容纳页面的个数，即帧的个数
-    Page* pages_;  // buffer_pool中的Page对象数组，在构造空间中申请内存空间，在析构函数中释放，大小为BUFFER_POOL_SIZE
-    // Sharded page table: each shard is a standalone unordered_map, protected by its own latch.
-    // This avoids data races on std::unordered_map under concurrent insert/erase/find.
-    static constexpr size_t kShardCount = 64;  // power of two for fast masking
-    std::array<std::unordered_map<PageId, frame_id_t, PageIdHash>, kShardCount>
-        page_table_shards_;            // PageId -> frame_id
-    std::array<std::mutex, kShardCount> shard_latches_;  // protects corresponding page_table_shards_[i]
-    std::list<frame_id_t> free_list_;  // 空闲帧编号的链表
-    DiskManager* disk_manager_;
-    Replacer* replacer_;  // buffer_pool的置换策略，当前赛题中为LRU置换策略
-    std::mutex free_latch_;                              // protects free_list_ and victim selection path
-
-    inline size_t shard_index(const PageId& pid) const { return std::hash<PageId>{}(pid) & (kShardCount - 1); }
+    size_t pool_size_;      // buffer_pool中可容纳页面的个数，即帧的个数
+    Page *pages_;           // buffer_pool中的Page对象数组，在构造空间中申请内存空间，在析构函数中释放，大小为BUFFER_POOL_SIZE
+    std::unordered_map<PageId, frame_id_t, PageIdHash> page_table_; // 帧号和页面号的映射哈希表，用于根据页面的PageId定位该页面的帧编号
+    std::list<frame_id_t> free_list_;   // 空闲帧编号的链表
+    DiskManager *disk_manager_;
+    Replacer *replacer_;    // buffer_pool的置换策略，当前赛题中为LRU置换策略
+    std::mutex latch_;      // 用于共享数据结构的并发控制
 
    public:
-    BufferPoolManager(size_t pool_size, DiskManager* disk_manager)
+    BufferPoolManager(size_t pool_size, DiskManager *disk_manager)
         : pool_size_(pool_size), disk_manager_(disk_manager) {
         // 为buffer pool分配一块连续的内存空间
         pages_ = new Page[pool_size_];
-        // Pre-reserve page_table buckets to avoid rehash during runtime
-        const size_t per_shard = (pool_size_ * 2) / kShardCount + 1;
-        for (auto &m : page_table_shards_) {
-            m.reserve(per_shard);
-        }
         // 可以被Replacer改变
         if (REPLACER_TYPE.compare("LRU"))
             replacer_ = new LRUReplacer(pool_size_);
@@ -77,7 +63,7 @@ class BufferPoolManager {
      */
     static void mark_dirty(Page* page) { page->is_dirty_ = true; }
 
-   public:
+   public: 
     Page* fetch_page(PageId page_id);
 
     bool unpin_page(PageId page_id, bool is_dirty);

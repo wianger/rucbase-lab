@@ -1,8 +1,6 @@
 #include <algorithm>
 #include <cstdio>
-#include <filesystem>
 #include <random>  // for std::default_random_engine
-#include <sstream>
 
 #include "gtest/gtest.h"
 
@@ -10,9 +8,9 @@
 #include "index/ix.h"
 #undef private  // for use private variables in "ix.h"
 
-#include "record/rm.h"
 #include "storage/buffer_pool_manager.h"
 #include "system/sm.h"
+#include "record/rm.h"
 const std::string TEST_DB_NAME = "BPlusTreeInsertTest_db";  // 以数据库名作为根目录
 const std::string TEST_FILE_NAME = "table1";                // 测试文件名的前缀
 // const int index_no = 0;                                     // 索引编号
@@ -44,13 +42,12 @@ class BPlusTreeTests : public ::testing::Test {
         ix_manager_ = std::make_unique<IxManager>(disk_manager_.get(), buffer_pool_manager_.get());
         txn_ = std::make_unique<Transaction>(0);
         rm_ = std::make_unique<RmManager>(disk_manager_.get(), buffer_pool_manager_.get());
-        sm_ =
-            std::make_unique<SmManager>(disk_manager_.get(), buffer_pool_manager_.get(), rm_.get(), ix_manager_.get());
+        sm_ = std::make_unique<SmManager>(disk_manager_.get(), buffer_pool_manager_.get(), rm_.get(), ix_manager_.get());
 
         // 如果测试目录不存在，则先创建测试目录
         if (disk_manager_->is_dir(TEST_DB_NAME)) {
             std::string cmd = "rm -rf " + TEST_DB_NAME;
-            if (system(cmd.c_str()) < 0) {
+            if (system(cmd.c_str()) < 0) {  
                 throw UnixError();
             }
         }
@@ -87,11 +84,11 @@ class BPlusTreeTests : public ::testing::Test {
         assert(disk_manager_->is_dir(TEST_DB_NAME));
     };
 
-    void ToGraph(const IxIndexHandle* ih, IxNodeHandle* node, BufferPoolManager* bpm, std::ofstream& out) const {
+    void ToGraph(const IxIndexHandle *ih, IxNodeHandle *node, BufferPoolManager *bpm, std::ofstream &out) const {
         std::string leaf_prefix("LEAF_");
         std::string internal_prefix("INT_");
         if (node->is_leaf_page()) {
-            IxNodeHandle* leaf = node;
+            IxNodeHandle *leaf = node;
             // Print node name
             out << leaf_prefix << leaf->get_page_no();
             // Print node properties
@@ -113,17 +110,17 @@ class BPlusTreeTests : public ::testing::Test {
             if (leaf->get_next_leaf() != INVALID_PAGE_ID && leaf->get_next_leaf() > 1) {
                 // 注意加上一个大于1的判断条件，否则若GetNextPageNo()是1，会把1那个结点也画出来
                 out << leaf_prefix << leaf->get_page_no() << " -> " << leaf_prefix << leaf->get_next_leaf() << ";\n";
-                out << "{rank=same " << leaf_prefix << leaf->get_page_no() << " " << leaf_prefix
-                    << leaf->get_next_leaf() << "};\n";
+                out << "{rank=same " << leaf_prefix << leaf->get_page_no() << " " << leaf_prefix << leaf->get_next_leaf()
+                    << "};\n";
             }
 
             // Print parent links if there is a parent
             if (leaf->get_parent_page_no() != INVALID_PAGE_ID) {
-                out << internal_prefix << leaf->get_parent_page_no() << ":p" << leaf->get_page_no() << " -> "
-                    << leaf_prefix << leaf->get_page_no() << ";\n";
+                out << internal_prefix << leaf->get_parent_page_no() << ":p" << leaf->get_page_no() << " -> " << leaf_prefix
+                    << leaf->get_page_no() << ";\n";
             }
         } else {
-            IxNodeHandle* inner = node;
+            IxNodeHandle *inner = node;
             // Print node name
             out << internal_prefix << inner->get_page_no();
             // Print node properties
@@ -155,10 +152,10 @@ class BPlusTreeTests : public ::testing::Test {
             }
             // Print leaves
             for (int i = 0; i < inner->get_size(); i++) {
-                IxNodeHandle* child_node = ih->fetch_node(inner->value_at(i));
+                IxNodeHandle *child_node = ih->fetch_node(inner->value_at(i));
                 ToGraph(ih, child_node, bpm, out);  // 继续递归
                 if (i > 0) {
-                    IxNodeHandle* sibling_node = ih->fetch_node(inner->value_at(i - 1));
+                    IxNodeHandle *sibling_node = ih->fetch_node(inner->value_at(i - 1));
                     if (!sibling_node->is_leaf_page() && !child_node->is_leaf_page()) {
                         out << "{rank=same " << internal_prefix << sibling_node->get_page_no() << " " << internal_prefix
                             << child_node->get_page_no() << "};\n";
@@ -176,11 +173,11 @@ class BPlusTreeTests : public ::testing::Test {
      * @param bpm 缓冲池
      * @param outf dot文件名
      */
-    void Draw(BufferPoolManager* bpm, const std::string& outf) {
+    void Draw(BufferPoolManager *bpm, const std::string &outf) {
         std::ofstream out(outf);
         out << "digraph G {" << std::endl;
-
-        IxNodeHandle* node = ih_->fetch_node(ih_->file_hdr_->root_page_);
+        
+        IxNodeHandle *node = ih_->fetch_node(ih_->file_hdr_->root_page_);
         ToGraph(ih_.get(), node, bpm, out);
         out << "}" << std::endl;
         out.close();
@@ -203,13 +200,13 @@ class BPlusTreeTests : public ::testing::Test {
      *
      * @param ih
      */
-    void check_leaf(const IxIndexHandle* ih) {
+    void check_leaf(const IxIndexHandle *ih) {
         // check leaf list
         page_id_t leaf_no = ih->file_hdr_->first_leaf_;
         while (leaf_no != IX_LEAF_HEADER_PAGE) {
-            IxNodeHandle* curr = ih->fetch_node(leaf_no);
-            IxNodeHandle* prev = ih->fetch_node(curr->get_prev_leaf());
-            IxNodeHandle* next = ih->fetch_node(curr->get_next_leaf());
+            IxNodeHandle *curr = ih->fetch_node(leaf_no);
+            IxNodeHandle *prev = ih->fetch_node(curr->get_prev_leaf());
+            IxNodeHandle *next = ih->fetch_node(curr->get_next_leaf());
             // Ensure prev->next == curr && next->prev == curr
             ASSERT_EQ(prev->get_next_leaf(), leaf_no);
             ASSERT_EQ(next->get_prev_leaf(), leaf_no);
@@ -226,14 +223,14 @@ class BPlusTreeTests : public ::testing::Test {
      * @param ih 树
      * @param now_page_no 当前遍历到的结点
      */
-    void check_tree(const IxIndexHandle* ih, int now_page_no) {
-        IxNodeHandle* node = ih->fetch_node(now_page_no);
+    void check_tree(const IxIndexHandle *ih, int now_page_no) {
+        IxNodeHandle *node = ih->fetch_node(now_page_no);
         if (node->is_leaf_page()) {
             buffer_pool_manager_->unpin_page(node->get_page_id(), false);
             return;
         }
-        for (int i = 0; i < node->get_size(); i++) {                  // 遍历node的所有孩子
-            IxNodeHandle* child = ih->fetch_node(node->value_at(i));  // 第i个孩子
+        for (int i = 0; i < node->get_size(); i++) {                 // 遍历node的所有孩子
+            IxNodeHandle *child = ih->fetch_node(node->value_at(i));  // 第i个孩子
             // check parent
             assert(child->get_parent_page_no() == now_page_no);
             // check first key
@@ -262,25 +259,25 @@ class BPlusTreeTests : public ::testing::Test {
      * @param ih
      * @param mock 函数外部记录插入/删除后的(key,rid)
      */
-    void check_all(IxIndexHandle* ih, const std::multimap<int, Rid>& mock) {
+    void check_all(IxIndexHandle *ih, const std::multimap<int, Rid> &mock) {
         check_tree(ih, ih->file_hdr_->root_page_);
         if (!ih->is_empty()) {
             check_leaf(ih);
         }
 
-        for (auto& entry : mock) {
+        for (auto &entry : mock) {
             int mock_key = entry.first;
             // test lower bound
             {
-                auto mock_lower = mock.lower_bound(mock_key);       // multimap的lower_bound方法
-                Iid iid = ih->lower_bound((const char*)&mock_key);  // IxIndexHandle的lower_bound方法
+                auto mock_lower = mock.lower_bound(mock_key);        // multimap的lower_bound方法
+                Iid iid = ih->lower_bound((const char *)&mock_key);  // IxIndexHandle的lower_bound方法
                 Rid rid = ih->get_rid(iid);
                 ASSERT_EQ(rid, mock_lower->second);
             }
             // test upper bound
             {
                 auto mock_upper = mock.upper_bound(mock_key);
-                Iid iid = ih->upper_bound((const char*)&mock_key);
+                Iid iid = ih->upper_bound((const char *)&mock_key);
                 if (iid != ih->leaf_end()) {
                     Rid rid = ih->get_rid(iid);
                     ASSERT_EQ(rid, mock_upper->second);
@@ -305,12 +302,13 @@ class BPlusTreeTests : public ::testing::Test {
         ASSERT_EQ(scan.is_end(), true);
         ASSERT_EQ(it, mock.end());
     }
+
 };
 
 /**
  * @brief 插入10个key，范围为1~10，插入的value取key的低32位，使用GetValue()函数测试插入的value(即Rid)是否正确
  * 每次插入后都会调用Draw()函数生成一个B+树的图
- *
+ * 
  * @note lab2 计分：10 points
  */
 TEST_F(BPlusTreeTests, InsertTest) {
@@ -325,12 +323,12 @@ TEST_F(BPlusTreeTests, InsertTest) {
         keys.push_back(key);
     }
 
-    const char* index_key;
+    const char *index_key;
     for (auto key : keys) {
         int32_t value = key & 0xFFFFFFFF;  // key的低32位
         Rid rid = {.page_no = static_cast<int32_t>(key >> 32),
                    .slot_no = value};  // page_id = (key>>32), slot_num = (key & 0xFFFFFFFF)
-        index_key = (const char*)&key;
+        index_key = (const char *)&key;
         bool insert_ret = ih_->insert_entry(index_key, rid, txn_.get());  // 调用Insert
         ASSERT_EQ(insert_ret, true);
 
@@ -340,7 +338,7 @@ TEST_F(BPlusTreeTests, InsertTest) {
     std::vector<Rid> rids;
     for (auto key : keys) {
         rids.clear();
-        index_key = (const char*)&key;
+        index_key = (const char *)&key;
         ih_->get_value(index_key, &rids, txn_.get());  // 调用GetValue
         EXPECT_EQ(rids.size(), 1);
 
@@ -351,7 +349,7 @@ TEST_F(BPlusTreeTests, InsertTest) {
     // 找不到未插入的数据
     for (int key = scale + 1; key <= scale + 100; key++) {
         rids.clear();
-        index_key = (const char*)&key;
+        index_key = (const char *)&key;
         ih_->get_value(index_key, &rids, txn_.get());  // 调用GetValue
         EXPECT_EQ(rids.size(), 0);
     }
@@ -359,7 +357,7 @@ TEST_F(BPlusTreeTests, InsertTest) {
 
 /**
  * @brief 随机插入1~10000
- *
+ * 
  * @note lab2 计分：20 points
  */
 TEST_F(BPlusTreeTests, LargeScaleTest) {
@@ -378,12 +376,12 @@ TEST_F(BPlusTreeTests, LargeScaleTest) {
     auto rng = std::default_random_engine{};
     std::shuffle(keys.begin(), keys.end(), rng);
 
-    const char* index_key;
+    const char *index_key;
     for (auto key : keys) {
         int32_t value = key & 0xFFFFFFFF;  // key的低32位
         Rid rid = {.page_no = static_cast<int32_t>(key >> 32),
                    .slot_no = value};  // page_id = (key>>32), slot_num = (key & 0xFFFFFFFF)
-        index_key = (const char*)&key;
+        index_key = (const char *)&key;
         bool insert_ret = ih_->insert_entry(index_key, rid, txn_.get());  // 调用Insert
         ASSERT_EQ(insert_ret, true);
     }
@@ -392,7 +390,7 @@ TEST_F(BPlusTreeTests, LargeScaleTest) {
     std::vector<Rid> rids;
     for (auto key : keys) {
         rids.clear();
-        index_key = (const char*)&key;
+        index_key = (const char *)&key;
         ih_->get_value(index_key, &rids, txn_.get());  // 调用GetValue
         EXPECT_EQ(rids.size(), 1);
 

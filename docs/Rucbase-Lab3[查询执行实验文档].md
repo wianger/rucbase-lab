@@ -141,7 +141,7 @@ std::unique_ptr<RmRecord> Next() override{}
 
 ```bash
 cd src/test/query
-python3 query_test_basic.py  # 100分
+python query_test_basic.py  # 100分
 ```
 
 
