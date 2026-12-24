@@ -17,6 +17,7 @@ See the Mulan PSL v2 for more details. */
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <list>
@@ -32,6 +33,8 @@ static constexpr int DEFAULT_PORT = 8765;
 static constexpr int LISTEN_BACKLOG = 8;
 // 单条请求的最大长度，超过时断开连接，避免不完整的请求无限占用内存
 static constexpr size_t MAX_REQUEST_LENGTH = 1 << 20;
+// DDL等待其他语句完成的最长时间。等待期间新的语句也需要排队，因此不能无限等待一条很慢的查询
+static constexpr std::chrono::seconds DDL_WAIT_TIMEOUT{3};
 
 // 全局的管理器对象
 static DiskManager disk_manager;
@@ -81,10 +84,12 @@ void report_failure(const std::string& message, const std::string& record, Conte
  * @description: 执行一条SQL语句
  * @param {string&} sql SQL语句
  * @param {Session&} session 当前连接的事务状态
+ * @param {int} client_fd 客户端的socket
  * @return {string} 返回给客户端的结果
  */
-std::string execute_sql(const std::string& sql, Session& session) {
+std::string execute_sql(const std::string& sql, Session& session, int client_fd) {
     Context context(&lock_manager, &txn_manager, nullptr);
+    context.client_fd_ = client_fd;
 
     Statement stmt;
     try {
@@ -109,7 +114,15 @@ std::string execute_sql(const std::string& sql, Session& session) {
     {
         std::scoped_lock queue{schema_queue};
         if (is_ddl(stmt)) {
-            exclusive_latch.lock();
+            const auto deadline = std::chrono::steady_clock::now() + DDL_WAIT_TIMEOUT;
+            while (!exclusive_latch.try_lock()) {
+                if (std::chrono::steady_clock::now() > deadline) {
+                    report_failure("Error: Other statements are still running, please retry later\n", "failure\n",
+                                   &context);
+                    return std::move(context.result_);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         } else {
             shared_latch.lock();
         }
@@ -208,7 +221,7 @@ void client_handler(Connection* connection) {
         }
         std::cout << "Read from client " + std::to_string(fd) + ": " + *request + "\n";
 
-        const std::string response = execute_sql(*request, session);
+        const std::string response = execute_sql(*request, session, fd);
         if (!send_response(fd, response.c_str(), response.size() + 1)) {  // 以'\0'结尾
             break;
         }
@@ -293,7 +306,7 @@ void start_server(int port, int signal_fd) {
         connection.worker = std::thread(client_handler, &connection);
     }
 
-    // 关闭所有连接的读取端，等待正在执行的语句完成，未提交的事务由各个线程回滚
+    // 关闭所有连接的读取端，等待正在执行的语句完成或中止，未提交的事务由各个线程回滚
     std::cout << "Try to close all client-connection.\n";
     close(sockfd_server);
     for (auto& connection : connections) {

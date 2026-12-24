@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import closing
 
 from rmdb_server import Server, parse_rows
 
@@ -327,8 +328,21 @@ class E2ETest(unittest.TestCase):
     def test_random_sql_matches_sqlite(self):
         """随机生成的语句，执行结果与SQLite一致"""
         for seed in range(12):
-            with self.subTest(seed=seed), sqlite3.connect(":memory:", isolation_level=None) as model:
+            with self.subTest(seed=seed), closing(sqlite3.connect(":memory:", isolation_level=None)) as model:
                 self.compare_with_sqlite(random.Random(seed), model)
+
+    def test_equi_join_keys(self):
+        """哈希连接的键：不同长度的字符串、正负零、重复值、多个等值条件"""
+        c = self.client()
+        self.ok(c, "create table a (s char(2), f float, i int);", "create table b (r char(5), g float, j int);",
+                "insert into a values ('ab', 0.0, 1);", "insert into a values ('ab', 1.5, 2);",
+                "insert into a values ('', -0.0, 3);", "insert into b values ('ab', -0.0, 1);",
+                "insert into b values ('abc', 0.0, 2);", "insert into b values ('', 1.5, 3);")
+        for cond, expected in (("s = r", [("1", "1"), ("2", "1"), ("3", "3")]),
+                               ("g = f", [("1", "1"), ("1", "2"), ("2", "3"), ("3", "1"), ("3", "2")]),
+                               ("s = r and f = g", [("1", "1")]),
+                               ("s = r and i < j", [])):
+            self.assertEqual(sorted(c.rows("select i, j from a, b where %s;" % cond)), expected, cond)
 
     def compare_with_sqlite(self, rng, model):
         self.restart()
@@ -516,13 +530,38 @@ class E2ETest(unittest.TestCase):
             for t in threads:
                 t.join()
 
+    def test_runaway_query(self):
+        """很慢的查询不会阻塞其他语句和DDL，客户端断开连接或服务端关闭时会中止"""
+        c = self.client()
+        self.ok(c, "create table t (id int);", "create table u (id int);", "create index u (id);",
+                *["insert into t values (%d);" % i for i in range(2000)])
+        for name in ("v", "w"):
+            self.ok(c, "create table %s (a%s int);" % (name, name),
+                    *["insert into %s values (%d);" % (name, i) for i in range(2000)])
+        slow = b"select id from t, v, w where id < av and av < aw and aw < id;\0"  # 需要比较数十亿对元组
+        runaway = self.server.client()
+        self.ok(runaway, "begin;", "insert into u values (1);")
+        runaway.send_raw(slow)
+        time.sleep(0.3)
+        self.assertIn("Error", c.sql("create table z (id int);"))  # 等待超时
+        self.assertEqual(c.rows("select * from t where id = 5;"), [("5",)])
+        runaway.close()
+        time.sleep(1)
+        self.ok(c, "create table z (id int);", "insert into u values (1);")  # 事务已经回滚并释放锁
+        self.client().send_raw(slow)
+        time.sleep(0.3)
+        start = time.time()
+        self.restart()
+        self.assertLess(time.time() - start, 5)
+        self.assertEqual(self.client().rows("select * from u;"), [("1",)])
+
     def test_random_history_is_serializable(self):
         """
         多个连接随机交错地执行事务，然后按提交顺序在SQLite上依次执行已提交的事务，每条语句的结果都必须相同。
         锁冲突不会等待，因此可以用一个线程控制所有连接，提交顺序是确定的
         """
         for seed in range(40):
-            with self.subTest(seed=seed), sqlite3.connect(":memory:", isolation_level=None) as model:
+            with self.subTest(seed=seed), closing(sqlite3.connect(":memory:", isolation_level=None)) as model:
                 for sql, reply in self.random_history(random.Random(seed)):
                     try:
                         rows = [tuple(map(str, row)) for row in model.execute(sql)]

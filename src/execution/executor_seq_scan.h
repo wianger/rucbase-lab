@@ -56,8 +56,9 @@ class SeqScanExecutor : public AbstractExecutor {
    private:
     /* 从scan_的当前位置开始，移动到第一条满足条件的记录 */
     void find_match() {
-        while (!scan_->is_end() && !predicate_.eval(scan_->data())) {
-            scan_->next();
+        for (; !scan_->is_end(); scan_->next()) {
+            context_->check_cancelled();
+            if (predicate_.eval(scan_->data())) return;
         }
     }
 };

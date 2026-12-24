@@ -25,12 +25,13 @@ class Client:
 
     def recv(self):
         """读取一条以'\\0'结尾的响应"""
-        while b"\0" not in self.buffer:
+        chunks = [self.buffer]
+        while b"\0" not in chunks[-1]:  # 只检查新收到的数据，避免结果很长时反复搜索
             chunk = self.sock.recv(65536)
             if not chunk:
                 raise ConnectionError("server closed the connection")
-            self.buffer += chunk
-        reply, self.buffer = self.buffer.split(b"\0", 1)
+            chunks.append(chunk)
+        reply, self.buffer = b"".join(chunks).split(b"\0", 1)
         return reply.decode()
 
     def sql(self, text):

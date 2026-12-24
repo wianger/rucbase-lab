@@ -10,8 +10,11 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+#include <poll.h>
+
 #include <string>
 
+#include "errors.h"
 #include "transaction/concurrency/lock_manager.h"
 #include "transaction/transaction.h"
 
@@ -27,4 +30,23 @@ struct Context {
     TransactionManager* txn_mgr_;
     Transaction* txn_;
     std::string result_;  // 返回给客户端的结果
+    int client_fd_ = -1;  // 客户端的socket，不是由客户端发起时为-1
+
+    /**
+     * @brief 客户端已经断开连接，或服务端正在关闭（此时会关闭socket的读取端）时，中止正在执行的语句
+     * 扫描和连接每处理一行都会调用，每隔CANCEL_CHECK_INTERVAL次才真正检查一次
+     */
+    void check_cancelled() {
+        static constexpr unsigned CANCEL_CHECK_INTERVAL = 1 << 14;
+        if (++rows_processed_ % CANCEL_CHECK_INTERVAL != 0 || client_fd_ < 0) {
+            return;
+        }
+        struct pollfd client{client_fd_, POLLRDHUP, 0};
+        if (poll(&client, 1, 0) > 0) {
+            throw InternalError("Query cancelled");
+        }
+    }
+
+   private:
+    unsigned rows_processed_ = 0;
 };

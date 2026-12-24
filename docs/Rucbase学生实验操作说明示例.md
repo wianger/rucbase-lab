@@ -22,18 +22,13 @@
 
 我们以`任务1.2 缓冲池替换策略`为例，进入`replacer`目录，其中源码文件如下：
 
-```bash
-Mode                 LastWriteTime         Length Name
-----                 -------------         ------ ----
--a----         2022/9/18     10:07           1352 clock_replacer.cpp
--a----         2022/9/18     10:07           1252 clock_replacer.h
--a----         2022/9/18     10:07           2039 clock_replacer_test.cpp
--a----         2022/9/18     10:07            434 CMakeLists.txt
--a----         2022/9/18     10:07           1590 lru_replacer.cpp
--a----         2022/9/18     10:07           2351 lru_replacer.h
--a----         2022/9/18     10:07           9615 lru_replacer_test.cpp
--a----         2022/9/18     10:07           1021 replacer.h
 ```
+lru_replacer.cpp
+lru_replacer.h
+replacer.h
+```
+
+对应的测试文件位于`src/test/storage/lru_replacer_test.cpp`。
 
 为完成本任务，你需要完成[Rucbase-Lab1存储管理实验文档](Rucbase-Lab1[存储管理实验文档].md)中指出的`Replacer`类相应接口，其中必做任务是LRU策略，你需要打开`lru_replacer.cpp`，在源码文件中，对于每个你需要实现的接口方法进行了功能描述和实现提示，示例如下：
 
@@ -124,41 +119,18 @@ Running main() from /home/aaron/rucdeke/rucbase-lab/deps/googletest/googletest/s
 
 ### 扩展
 
-整个项目是是由`cmake`管理的，如果你想知道编译命令为什么这么写，请打开每个模块下的`CMakeLists.txt`
-
-```cmake
-set(SOURCES lru_replacer.cpp clock_replacer.cpp)
-add_library(lru_replacer STATIC ${SOURCES})
-add_library(clock_replacer STATIC ${SOURCES})
-
-add_executable(lru_replacer_test lru_replacer_test.cpp)
-target_link_libraries(lru_replacer_test lru_replacer gtest_main)  # add gtest
-
-
-
-add_executable(clock_replacer_test clock_replacer_test.cpp)
-target_link_libraries(clock_replacer_test clock_replacer gtest_main)  # add gtest
-```
-
-这里将`lru_replacer_test.cpp`生成可执行文件`lru_replacer_test`，因此你需要`make lru_replacer_test`来生成测试可执行文件，其他实验测试命名以依据此规范。
+整个项目是由`cmake`管理的。根目录下的`CMakeLists.txt`把`src`中的所有源文件编译为一个静态库，服务端和测试都链接该库；`src/test/CMakeLists.txt`为每个测试源文件生成一个同名的可执行文件，例如`lru_replacer_test.cpp`对应`make lru_replacer_test`。
 
 ## 想运行数据库？
 
-当然可以！同样是以上文的`CMakeLists.txt`为例，你可以编译自己的库文件，如你自己实现了`lru_replacer`，你可以进行如下编译操作
+当然可以！编译并启动服务端：
 
 ```bash
-make lru_replacer
--- Configuring done
--- Generating done
--- Build files have been written to: /home/aaron/rucdeke/rucbase-lab/build
-Scanning dependencies of target lru_replacer
-[ 33%] Building CXX object src/replacer/CMakeFiles/lru_replacer.dir/lru_replacer.cpp.o
-[ 66%] Building CXX object src/replacer/CMakeFiles/lru_replacer.dir/clock_replacer.cpp.o
-[100%] Linking CXX static library ../../lib/liblru_replacer.a
-[100%] Built target lru_replacer
+make rmdb
+./bin/rmdb test_db
 ```
 
-在`rucbase-lab/build/lib`下你可以看到你生成的`liblru_replacer.a`静态库文件，你可以将它替换掉我们提供的静态库文件，这样就可以编译一个以你自己实现的`lru_replacer`作为相应功能模块的数据库可执行文件。
+客户端的编译和使用方法见[Rucbase使用文档](Rucbase使用文档.md)。
 
 ## 如何提交
 

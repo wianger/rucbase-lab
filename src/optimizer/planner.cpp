@@ -99,9 +99,9 @@ std::unique_ptr<AbstractExecutor> plan_join(SmManager* sm, std::vector<std::stri
         tabs.erase(next);
         auto scan = plan_scan(sm, tab_name, take_conds({tab_name}), context);
         joined.insert(tab_name);
-        plan = plan == nullptr
-                   ? std::move(scan)
-                   : std::make_unique<NestedLoopJoinExecutor>(std::move(plan), std::move(scan), take_conds(joined));
+        plan = plan == nullptr ? std::move(scan)
+                               : std::make_unique<NestedLoopJoinExecutor>(std::move(plan), std::move(scan),
+                                                                          take_conds(joined), context);
     }
     return plan;
 }

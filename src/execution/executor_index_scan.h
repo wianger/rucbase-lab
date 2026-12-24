@@ -71,6 +71,7 @@ class IndexScanExecutor : public AbstractExecutor {
     /* 从pos_开始，移动到第一条满足条件的记录 */
     void find_match() {
         for (; !is_end(); pos_++) {
+            context_->check_cancelled();
             if (!page_ || page_->get_page_no() != rid().page_no) {
                 page_.emplace(fh_->pin_page(rid().page_no));
             }
