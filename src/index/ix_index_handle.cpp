@@ -328,37 +328,37 @@ std::vector<Rid> IxIndexHandle::scan_range(const IxScanRange& range, int tab_fd,
     Transaction* txn = context != nullptr ? context->txn_ : nullptr;
     std::shared_lock latch{root_latch_};
     std::vector<Rid> rids;
+    std::vector<LockDataId> locks;  // 当前叶子结点中需要加锁的对象，一次申请以减少对锁管理器的访问
     const Iid begin = locate(range.lower.data(), !range.lower_inclusive);
     IxNodeGuard leaf = fetch_guard(begin.page_no);
-    for (int slot_no = begin.slot_no;; slot_no++) {
-        if (slot_no >= leaf->get_size()) {
-            if (leaf->get_page_no() == file_hdr_->last_leaf_) {
-                break;
+    for (int slot_no = begin.slot_no;; slot_no = 0) {
+        bool finished = false;
+        for (; slot_no < leaf->get_size() && !finished; slot_no++) {
+            const Rid rid = *leaf->get_rid(slot_no);
+            const int cmp = leaf->compare_key(slot_no, range.upper.data());
+            const bool in_range = cmp < 0 || (cmp == 0 && range.upper_inclusive);
+            if (!(in_range && range.is_point)) {
+                locks.push_back({LockDataType::GAP, fd_, rid});
             }
-            leaf = fetch_guard(leaf->get_next_leaf());
-            slot_no = 0;
+            if (in_range) {
+                locks.push_back({LockDataType::RECORD, tab_fd, rid});
+                rids.push_back(rid);
+            }
+            finished = !in_range || range.is_point;
         }
-        const Rid rid = *leaf->get_rid(slot_no);
-        const int cmp = leaf->compare_key(slot_no, range.upper.data());
-        const bool in_range = cmp < 0 || (cmp == 0 && range.upper_inclusive);
-        if (txn != nullptr && !(in_range && range.is_point)) {
-            context->lock_mgr_->lock_shared_on_gap(txn, rid, fd_);
-        }
-        if (!in_range) {
-            return rids;
+        const bool is_last = leaf->get_page_no() == file_hdr_->last_leaf_;
+        if (!finished && is_last) {
+            locks.push_back({LockDataType::GAP, fd_, SUPREMUM_RID});
         }
         if (txn != nullptr) {
-            context->lock_mgr_->lock_shared_on_record(txn, rid, tab_fd);
+            context->lock_mgr_->lock_shared_on_range(txn, locks, tab_fd);
         }
-        rids.push_back(rid);
-        if (range.is_point) {
+        if (finished || is_last) {
             return rids;
         }
+        locks.clear();
+        leaf = fetch_guard(leaf->get_next_leaf());
     }
-    if (txn != nullptr) {
-        context->lock_mgr_->lock_shared_on_gap(txn, SUPREMUM_RID, fd_);
-    }
-    return rids;
 }
 
 /**

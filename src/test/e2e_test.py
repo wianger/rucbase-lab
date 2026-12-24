@@ -194,6 +194,27 @@ class E2ETest(unittest.TestCase):
             self.assertEqual(server.client().rows("select * from t;"), [("1",)])
             self.assertEqual(server.stop(), 0)
 
+    def test_disk_full_on_shutdown(self):
+        """关闭时某张表写入失败，不影响其他表"""
+        script = os.path.join(self.server.workdir, "rmdb_limited")
+        with open(script, "w") as f:  # 限制单个文件的大小，忽略SIGXFSZ使写入返回错误
+            f.write('#!/bin/sh\ntrap "" XFSZ\nulimit -f 200\nexec "%s" "$@"\n' % self.server.rmdb)
+        os.chmod(script, 0o755)
+        workdir = os.path.join(self.server.workdir, "limited")
+        with Server(script, workdir) as server:
+            c = server.client()
+            for name in ("a", "b", "d", "e"):
+                self.ok(c, "create table %s (id int);" % name, "create index %s (id);" % name,
+                        "insert into %s values (1);" % name)
+            self.ok(c, "create table big (id int, s char(500));")
+            for i in range(800):
+                c.sql("insert into big values (%d, '');" % i)  # 缓冲池较小时，这里就会因为换页而返回写入错误
+            self.assertEqual(server.stop(), 1)
+        with Server(self.server.rmdb, workdir, fresh=False) as server:
+            for name in ("a", "b", "d", "e"):
+                self.assertEqual(server.client().rows("select * from %s;" % name), [("1",)])
+                self.assertEqual(server.client().rows("select * from %s where id = 1;" % name), [("1",)])
+
     def test_long_result(self):
         """结果和字段内容都不会被截断"""
         c = self.client()
@@ -468,12 +489,39 @@ class E2ETest(unittest.TestCase):
         c.sql("create index t (id);")
         self.assertEqual(sorted(c.rows("select * from t;")), sorted(c.rows("select * from t where id >= 0;")))
 
+    def test_ddl_is_not_starved(self):
+        """持续有查询时，DDL也能及时执行"""
+        c = self.client()
+        self.ok(c, "create table t (id int, s char(200));",
+                *["insert into t values (%d, 'x');" % i for i in range(3000)])
+        stop = threading.Event()
+
+        def read():
+            client = self.server.client()
+            while not stop.is_set():
+                client.sql("select id from t where s = 'y';")
+            client.close()
+
+        threads = [threading.Thread(target=read) for _ in range(12)]
+        for t in threads:
+            t.start()
+        try:
+            time.sleep(0.5)
+            start = time.time()
+            for i in range(5):
+                self.ok(c, "create table d%d (id int);" % i)
+            self.assertLess(time.time() - start, 5)
+        finally:
+            stop.set()
+            for t in threads:
+                t.join()
+
     def test_random_history_is_serializable(self):
         """
         多个连接随机交错地执行事务，然后按提交顺序在SQLite上依次执行已提交的事务，每条语句的结果都必须相同。
         锁冲突不会等待，因此可以用一个线程控制所有连接，提交顺序是确定的
         """
-        for seed in range(25):
+        for seed in range(40):
             with self.subTest(seed=seed), sqlite3.connect(":memory:", isolation_level=None) as model:
                 for sql, reply in self.random_history(random.Random(seed)):
                     try:
@@ -495,6 +543,18 @@ class E2ETest(unittest.TestCase):
                                                           "create table u (k int, w int);")]
         indexes = set()
 
+        def toggle_index(client):
+            """创建或删除一个随机的索引"""
+            name, cols = rng.choice([("t", "k"), ("t", "v, k"), ("u", "k"), ("u", "w")])
+            index = '"%s %s"' % (name, cols)
+            create = index not in indexes
+            reply = client.sql("%s index %s (%s);" % ("create" if create else "drop", name, cols))
+            if reply != "abort\n":
+                history.append(("create unique index %s on %s (%s)" % (index, name, cols) if create else
+                                "drop index " + index, reply))
+            if reply == "":
+                indexes.symmetric_difference_update({index})
+
         def value():
             return rng.randrange(8)
 
@@ -514,6 +574,8 @@ class E2ETest(unittest.TestCase):
                                 "select * from t, u%s;" % where(["t", "u"], ["t.k = u.k"]),
                                 "select * from %s%s;" % (name, where([name]))], [33, 8, 20, 10, 29])[0]
 
+        for _ in range(3):  # 表为空时创建一定成功，使多数语句通过索引执行，从而检验间隙锁
+            toggle_index(clients[0])
         txns = [None] * len(clients)  # 每个连接的显式事务中已经执行的语句
         for _ in range(250):
             i = rng.randrange(len(clients))
@@ -526,16 +588,8 @@ class E2ETest(unittest.TestCase):
             elif txns[i] is None and action < 0.7:
                 self.ok(client, "begin;")
                 txns[i] = []
-            elif txns[i] is None and action < 0.75:
-                name, cols = rng.choice([("t", "k"), ("t", "v, k"), ("u", "k"), ("u", "w")])
-                index = '"%s %s"' % (name, cols)
-                create = index not in indexes
-                reply = client.sql("%s index %s (%s);" % ("create" if create else "drop", name, cols))
-                if reply != "abort\n":
-                    history.append(("create unique index %s on %s (%s)" % (index, name, cols) if create else
-                                    "drop index " + index, reply))
-                if reply == "":
-                    indexes ^= {index}
+            elif txns[i] is None and action < 0.72:
+                toggle_index(client)
             else:
                 sql = statement()
                 reply = client.sql(sql)

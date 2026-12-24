@@ -78,6 +78,12 @@ class RmFileHandle {
         return Bitmap::is_set(page_handle.bitmap, rid.slot_no);  // page的slot_no位置上是否有record
     }
 
+    /* 固定一个页面，用于连续读取其中的多条记录。读取时不持有闩，调用者需要持有这些记录的锁 */
+    RmPageHandle pin_page(int page_no) const {
+        std::shared_lock latch{latch_};
+        return fetch_page_handle(page_no);
+    }
+
     std::unique_ptr<RmRecord> get_record(const Rid& rid, Context* context) const;
 
     Rid insert_record(char* buf, Context* context);

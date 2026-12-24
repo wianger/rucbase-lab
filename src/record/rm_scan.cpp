@@ -23,14 +23,21 @@ void RmScan::next() {
     if (is_end()) {
         return;
     }
-    std::shared_lock latch{file_handle_->latch_};
     const int max_n = file_handle_->file_hdr_.num_records_per_page;
-    for (; rid_.page_no < file_handle_->file_hdr_.num_pages; rid_ = Rid{rid_.page_no + 1, -1}) {
-        RmPageHandle page_handle = file_handle_->fetch_page_handle(rid_.page_no);
-        rid_.slot_no = Bitmap::next_bit(true, page_handle.bitmap, max_n, rid_.slot_no);
+    while (true) {
+        if (!page_) {
+            std::shared_lock latch{file_handle_->latch_};
+            if (rid_.page_no >= file_handle_->file_hdr_.num_pages) {
+                rid_ = Rid{RM_NO_PAGE, -1};
+                return;
+            }
+            page_.emplace(file_handle_->fetch_page_handle(rid_.page_no));
+        }
+        rid_.slot_no = Bitmap::next_bit(true, page_->bitmap, max_n, rid_.slot_no);
         if (rid_.slot_no < max_n) {
             return;
         }
+        page_.reset();
+        rid_ = Rid{rid_.page_no + 1, -1};
     }
-    rid_ = Rid{RM_NO_PAGE, -1};
 }

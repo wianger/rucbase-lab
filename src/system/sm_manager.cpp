@@ -89,12 +89,24 @@ void SmManager::flush_meta() {
  * @description: 关闭数据库并把数据落盘
  */
 void SmManager::close_db() {
-    flush_meta();
-    for (auto& [_, fh] : fhs_) {
-        rm_manager_->close_file(fh.get());
+    std::string failed;
+    // 某个文件写入失败（例如磁盘已满）时，继续保存其余的文件
+    auto save = [&](const std::string& name, auto close) {
+        try {
+            close();
+        } catch (RMDBError& e) {
+            failed += "\n  " + name + ": " + e.what();
+        }
+    };
+    save(DB_META_NAME, [&] { flush_meta(); });
+    for (auto& entry : fhs_) {
+        save(entry.first, [&] { rm_manager_->close_file(entry.second.get()); });
     }
-    for (auto& [_, ih] : ihs_) {
-        ix_manager_->close_index(ih.get());
+    for (auto& entry : ihs_) {
+        save(entry.first, [&] { ix_manager_->close_index(entry.second.get()); });
+    }
+    if (!failed.empty()) {
+        throw InternalError("Failed to save the database:" + failed);
     }
 }
 

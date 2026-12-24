@@ -21,7 +21,6 @@ class SeqScanExecutor : public AbstractExecutor {
     Predicate predicate_;
     Context* context_;
     std::optional<RmScan> scan_;
-    std::unique_ptr<RmRecord> record_;  // 当前满足条件的记录
 
    public:
     SeqScanExecutor(SmManager* sm, const std::string& tab_name, const std::vector<Condition>& conds, Context* context)
@@ -48,16 +47,17 @@ class SeqScanExecutor : public AbstractExecutor {
         find_match();
     }
 
-    std::unique_ptr<RmRecord> Next() override { return std::make_unique<RmRecord>(*record_); }
+    std::unique_ptr<RmRecord> Next() override {
+        return std::make_unique<RmRecord>(static_cast<int>(tupleLen()), scan_->data());
+    }
 
     Rid rid() const override { return scan_->rid(); }
 
    private:
     /* 从scan_的当前位置开始，移动到第一条满足条件的记录 */
     void find_match() {
-        for (; !scan_->is_end(); scan_->next()) {
-            record_ = fh_->get_record(scan_->rid(), nullptr);  // 已经持有表级共享锁
-            if (predicate_.eval(record_->data)) return;
+        while (!scan_->is_end() && !predicate_.eval(scan_->data())) {
+            scan_->next();
         }
     }
 };

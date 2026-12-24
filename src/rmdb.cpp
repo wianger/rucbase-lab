@@ -44,6 +44,8 @@ static TransactionManager txn_manager(&lock_manager, &sm_manager);
 
 // 保护数据库的元数据以及打开的文件：DDL语句独占，其他语句共享。只在单条语句执行期间持有
 static std::shared_mutex schema_latch;
+// 申请schema_latch之前先排队。shared_mutex可能一直优先满足读者，使DDL在持续有查询时无法执行
+static std::mutex schema_queue;
 
 /* 一个客户端连接 */
 struct Connection {
@@ -104,10 +106,13 @@ std::string execute_sql(const std::string& sql, Session& session) {
 
     std::unique_lock exclusive_latch(schema_latch, std::defer_lock);
     std::shared_lock shared_latch(schema_latch, std::defer_lock);
-    if (is_ddl(stmt)) {
-        exclusive_latch.lock();
-    } else {
-        shared_latch.lock();
+    {
+        std::scoped_lock queue{schema_queue};
+        if (is_ddl(stmt)) {
+            exclusive_latch.lock();
+        } else {
+            shared_latch.lock();
+        }
     }
 
     if (session.txn == nullptr) {

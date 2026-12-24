@@ -127,9 +127,17 @@ bool LockManager::try_lock_exclusive_on_record(Transaction* txn, const Rid& rid,
     return acquire(txn, LockDataId{LockDataType::RECORD, tab_fd, rid}, LockMode::EXCLUSIVE);
 }
 
-bool LockManager::lock_shared_on_gap(Transaction* txn, const Rid& next_rid, int ix_fd) {
+bool LockManager::lock_shared_on_range(Transaction* txn, const std::vector<LockDataId>& ids, int tab_fd) {
     std::scoped_lock lock{latch_};
-    acquire_or_abort(txn, gap_id(ix_fd, next_rid), LockMode::SHARED);
+    // 其他事务插入和修改之前都要申请表级IX锁，因此表级共享锁已经包含了所有的行和间隙
+    if (table_lock_covers(txn, tab_fd, LockMode::SHARED) ||
+        (txn->get_lock_set().size() > LOCK_ESCALATION_THRESHOLD && acquire(txn, table_id(tab_fd), LockMode::SHARED))) {
+        return true;
+    }
+    acquire_or_abort(txn, table_id(tab_fd), LockMode::INTENTION_SHARED);
+    for (auto& id : ids) {
+        acquire_or_abort(txn, id, LockMode::SHARED);
+    }
     return true;
 }
 

@@ -77,6 +77,7 @@ class Server:
             if exited:
                 raise RuntimeError("rmdb exited with %d, see server.log" % self.process.returncode)
             time.sleep(0.01)
+        self.stop()
         raise RuntimeError("rmdb did not start")
 
     def stop(self):

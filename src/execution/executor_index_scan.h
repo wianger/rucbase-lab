@@ -12,6 +12,7 @@ See the Mulan PSL v2 for more details. */
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 
 #include "predicate.h"
 
@@ -27,7 +28,7 @@ class IndexScanExecutor : public AbstractExecutor {
     Context* context_;
     std::vector<Rid> rids_;             // 索引扫描得到的所有记录，已经加锁
     size_t pos_ = 0;                    // 当前记录在rids_中的位置
-    std::unique_ptr<RmRecord> record_;  // 当前满足条件的记录
+    std::optional<RmPageHandle> page_;  // 当前记录所在的页面，相邻的记录通常位于同一个页面
 
    public:
     IndexScanExecutor(SmManager* sm, std::string tab_name, std::vector<Condition> conds, IndexMeta index,
@@ -60,7 +61,9 @@ class IndexScanExecutor : public AbstractExecutor {
         find_match();
     }
 
-    std::unique_ptr<RmRecord> Next() override { return std::make_unique<RmRecord>(*record_); }
+    std::unique_ptr<RmRecord> Next() override {
+        return std::make_unique<RmRecord>(static_cast<int>(tupleLen()), page_->get_slot(rid().slot_no));
+    }
 
     Rid rid() const override { return rids_[pos_]; }
 
@@ -68,8 +71,10 @@ class IndexScanExecutor : public AbstractExecutor {
     /* 从pos_开始，移动到第一条满足条件的记录 */
     void find_match() {
         for (; !is_end(); pos_++) {
-            record_ = fh_->get_record(rids_[pos_], nullptr);
-            if (predicate_.eval(record_->data)) return;
+            if (!page_ || page_->get_page_no() != rid().page_no) {
+                page_.emplace(fh_->pin_page(rid().page_no));
+            }
+            if (predicate_.eval(page_->get_slot(rid().slot_no))) return;
         }
     }
 

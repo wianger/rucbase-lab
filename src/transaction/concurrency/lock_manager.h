@@ -23,6 +23,9 @@ See the Mulan PSL v2 for more details. */
  */
 class LockManager {
    public:
+    /* 事务持有的锁超过该数量后，范围扫描会尝试升级为表级共享锁，避免锁表过大 */
+    static constexpr size_t LOCK_ESCALATION_THRESHOLD = 1000;
+
     /* 加锁类型，包括共享锁、排他锁、意向共享锁、意向排他锁、SIX（意向排他锁+共享锁） */
     enum class LockMode { INTENTION_SHARED = 0, INTENTION_EXCLUSIVE, SHARED, S_IX, EXCLUSIVE };
 
@@ -59,8 +62,8 @@ class LockManager {
 
     /* 间隙锁，next_rid为间隙右端索引项指向的记录，或SUPREMUM_RID */
 
-    /* 用于范围扫描：阻止其他事务在间隙中插入或删除索引项 */
-    bool lock_shared_on_gap(Transaction* txn, const Rid& next_rid, int ix_fd);
+    /* 用于范围扫描：对ids中的行和间隙申请共享锁，阻止其他事务修改记录，或在间隙中插入、删除索引项 */
+    bool lock_shared_on_range(Transaction* txn, const std::vector<LockDataId>& ids, int tab_fd);
 
     /* 用于删除索引项：在事务结束之前，被删除的索引项所在的间隙不能被其他事务扫描或插入 */
     bool lock_exclusive_on_gap(Transaction* txn, const Rid& next_rid, int ix_fd);

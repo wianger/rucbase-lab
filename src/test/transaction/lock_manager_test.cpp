@@ -88,8 +88,8 @@ TEST(LockManagerTest, TableLockCoversRecords) {
 TEST(LockManagerTest, GapLock) {
     LockManager m;
     Transaction a(1), b(2);
-    m.lock_shared_on_gap(&a, R1, IX);
-    m.lock_shared_on_gap(&b, R1, IX);
+    m.lock_shared_on_range(&a, {{LockDataType::GAP, IX, R1}}, TAB);
+    m.lock_shared_on_range(&b, {{LockDataType::GAP, IX, R1}}, TAB);
     // 只有自己持有间隙锁时才能插入
     EXPECT_THROW(m.check_insert_into_gap(&a, R1, IX), TransactionAbortException);
     EXPECT_NO_THROW(m.check_insert_into_gap(&a, R2, IX));
@@ -100,10 +100,33 @@ TEST(LockManagerTest, GapLock) {
         conflicts(m, &a, [](LockManager& m, Transaction* t) { return m.lock_exclusive_on_record(t, R1, IX); }));
 }
 
+// 锁过多时升级为表锁；与其他事务冲突而无法升级时，继续使用行锁
+TEST(LockManagerTest, Escalation) {
+    std::vector<LockDataId> ids;
+    for (int i = 0; i <= static_cast<int>(LockManager::LOCK_ESCALATION_THRESHOLD); i++) {
+        ids.push_back({LockDataType::RECORD, TAB, Rid{2, i}});
+    }
+    for (bool has_writer : {false, true}) {
+        LockManager m;
+        Transaction a(1), b(2);
+        if (has_writer) {
+            m.lock_exclusive_on_record(&b, R1, TAB);
+        }
+        m.lock_shared_on_range(&a, ids, TAB);
+        const size_t before = a.get_lock_set().size();
+        m.lock_shared_on_range(&a, {{LockDataType::RECORD, TAB, R2}}, TAB);
+        EXPECT_EQ(a.get_lock_set().size(), before + (has_writer ? 1 : 0));
+        EXPECT_THROW(m.lock_exclusive_on_record(&b, R2, TAB), TransactionAbortException);
+        EXPECT_EQ(
+            conflicts(m, &b, [](LockManager& m, Transaction* t) { return m.lock_exclusive_on_record(t, R3, TAB); }),
+            !has_writer);
+    }
+}
+
 TEST(LockManagerTest, InheritGap) {
     LockManager m;
     Transaction a(1), b(2);
-    m.lock_shared_on_gap(&a, R1, IX);
+    m.lock_shared_on_range(&a, {{LockDataType::GAP, IX, R1}}, TAB);
     m.inherit_gap(R1, R3, IX);
     EXPECT_THROW(m.check_insert_into_gap(&b, R3, IX), TransactionAbortException);
     EXPECT_THROW(m.check_insert_into_gap(&b, R1, IX), TransactionAbortException);
