@@ -12,150 +12,113 @@ See the Mulan PSL v2 for more details. */
 
 #include <cerrno>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <vector>
 
+/* 可以恢复的错误：语句执行失败，错误信息返回给客户端 */
 class RMDBError : public std::exception {
    public:
-    RMDBError() : _msg("Error: ") {}
+    explicit RMDBError(const std::string& msg) : msg_(msg) {}
 
-    RMDBError(const std::string &msg) : _msg("Error: " + msg) {}
+    const char* what() const noexcept override { return msg_.c_str(); }
 
-    const char *what() const noexcept override { return _msg.c_str(); }
-
-    int get_msg_len() { return _msg.length(); }
-
-    std::string _msg;
+   private:
+    std::string msg_;
 };
 
-class InternalError : public RMDBError {
-   public:
-    InternalError(const std::string &msg) : RMDBError(msg) {}
+struct InternalError : RMDBError {
+    using RMDBError::RMDBError;
 };
 
-// PF errors
-class UnixError : public RMDBError {
-   public:
+struct SyntaxError : RMDBError {
+    explicit SyntaxError(const std::string& msg) : RMDBError("syntax error, " + msg) {}
+};
+
+// 文件
+struct UnixError : RMDBError {
     UnixError() : RMDBError(strerror(errno)) {}
 };
 
-class FileNotOpenError : public RMDBError {
-   public:
-    FileNotOpenError(int fd) : RMDBError("Invalid file descriptor: " + std::to_string(fd)) {}
+struct FileNotOpenError : RMDBError {
+    explicit FileNotOpenError(int fd) : RMDBError("Invalid file descriptor: " + std::to_string(fd)) {}
 };
 
-class FileNotClosedError : public RMDBError {
-   public:
-    FileNotClosedError(const std::string &filename) : RMDBError("File is opened: " + filename) {}
+struct FileNotClosedError : RMDBError {
+    explicit FileNotClosedError(const std::string& filename) : RMDBError("File is opened: " + filename) {}
 };
 
-class FileExistsError : public RMDBError {
-   public:
-    FileExistsError(const std::string &filename) : RMDBError("File already exists: " + filename) {}
+struct FileExistsError : RMDBError {
+    explicit FileExistsError(const std::string& filename) : RMDBError("File already exists: " + filename) {}
 };
 
-class FileNotFoundError : public RMDBError {
-   public:
-    FileNotFoundError(const std::string &filename) : RMDBError("File not found: " + filename) {}
+struct FileNotFoundError : RMDBError {
+    explicit FileNotFoundError(const std::string& filename) : RMDBError("File not found: " + filename) {}
 };
 
-// RM errors
-class RecordNotFoundError : public RMDBError {
-   public:
+// 记录与索引
+struct RecordNotFoundError : RMDBError {
     RecordNotFoundError(int page_no, int slot_no)
         : RMDBError("Record not found: (" + std::to_string(page_no) + "," + std::to_string(slot_no) + ")") {}
 };
 
-class InvalidRecordSizeError : public RMDBError {
-   public:
-    InvalidRecordSizeError(int record_size) : RMDBError("Invalid record size: " + std::to_string(record_size)) {}
+struct PageNotExistError : RMDBError {
+    PageNotExistError(const std::string& table_name, int page_no)
+        : RMDBError("Page " + std::to_string(page_no) + " in table " + table_name + " not exists") {}
 };
 
-// IX errors
-class InvalidColLengthError : public RMDBError {
-   public:
-    InvalidColLengthError(int col_len) : RMDBError("Invalid column length: " + std::to_string(col_len)) {}
+struct InvalidRecordSizeError : RMDBError {
+    explicit InvalidRecordSizeError(int size) : RMDBError("Invalid record size: " + std::to_string(size)) {}
 };
 
-class IndexEntryNotFoundError : public RMDBError {
-   public:
+struct InvalidColLengthError : RMDBError {
+    explicit InvalidColLengthError(int len) : RMDBError("Invalid column length: " + std::to_string(len)) {}
+};
+
+struct IndexEntryNotFoundError : RMDBError {
     IndexEntryNotFoundError() : RMDBError("Index entry not found") {}
 };
 
-// SM errors
-class DatabaseNotFoundError : public RMDBError {
-   public:
-    DatabaseNotFoundError(const std::string &db_name) : RMDBError("Database not found: " + db_name) {}
+struct DuplicateKeyError : RMDBError {
+    explicit DuplicateKeyError(const std::string& index_name)
+        : RMDBError("Duplicate key in unique index: " + index_name) {}
 };
 
-class DatabaseExistsError : public RMDBError {
-   public:
-    DatabaseExistsError(const std::string &db_name) : RMDBError("Database already exists: " + db_name) {}
+// 元数据
+struct TableNotFoundError : RMDBError {
+    explicit TableNotFoundError(const std::string& tab_name) : RMDBError("Table not found: " + tab_name) {}
 };
 
-class TableNotFoundError : public RMDBError {
-   public:
-    TableNotFoundError(const std::string &tab_name) : RMDBError("Table not found: " + tab_name) {}
+struct TableExistsError : RMDBError {
+    explicit TableExistsError(const std::string& tab_name) : RMDBError("Table already exists: " + tab_name) {}
 };
 
-class TableExistsError : public RMDBError {
-   public:
-    TableExistsError(const std::string &tab_name) : RMDBError("Table already exists: " + tab_name) {}
+struct ColumnNotFoundError : RMDBError {
+    explicit ColumnNotFoundError(const std::string& col_name) : RMDBError("Column not found: " + col_name) {}
 };
 
-class ColumnNotFoundError : public RMDBError {
-   public:
-    ColumnNotFoundError(const std::string &col_name) : RMDBError("Column not found: " + col_name) {}
+struct AmbiguousColumnError : RMDBError {
+    explicit AmbiguousColumnError(const std::string& col_name) : RMDBError("Ambiguous column: " + col_name) {}
 };
 
-class IndexNotFoundError : public RMDBError {
-   public:
-    IndexNotFoundError(const std::string &tab_name, const std::vector<std::string> &col_names) {
-        _msg += "Index not found: " + tab_name + ".(";
-        for(size_t i = 0; i < col_names.size(); ++i) {
-            if(i > 0) _msg += ", ";
-            _msg += col_names[i];
-        }
-        _msg += ")";
-    }
+struct IndexNotFoundError : RMDBError {
+    explicit IndexNotFoundError(const std::string& index_name) : RMDBError("Index not found: " + index_name) {}
 };
 
-class IndexExistsError : public RMDBError {
-   public:
-    IndexExistsError(const std::string &tab_name, const std::vector<std::string> &col_names) {
-        _msg += "Index already exists: " + tab_name + ".(";
-        for(size_t i = 0; i < col_names.size(); ++i) {
-            if(i > 0) _msg += ", ";
-            _msg += col_names[i];
-        }
-        _msg += ")";
-    }
+struct IndexExistsError : RMDBError {
+    explicit IndexExistsError(const std::string& index_name) : RMDBError("Index already exists: " + index_name) {}
 };
 
-// QL errors
-class InvalidValueCountError : public RMDBError {
-   public:
+// 语句
+struct InvalidValueCountError : RMDBError {
     InvalidValueCountError() : RMDBError("Invalid value count") {}
 };
 
-class StringOverflowError : public RMDBError {
-   public:
+struct StringOverflowError : RMDBError {
     StringOverflowError() : RMDBError("String is too long") {}
 };
 
-class IncompatibleTypeError : public RMDBError {
-   public:
-    IncompatibleTypeError(const std::string &lhs, const std::string &rhs)
+struct IncompatibleTypeError : RMDBError {
+    IncompatibleTypeError(const std::string& lhs, const std::string& rhs)
         : RMDBError("Incompatible type error: lhs " + lhs + ", rhs " + rhs) {}
-};
-
-class AmbiguousColumnError : public RMDBError {
-   public:
-    AmbiguousColumnError(const std::string &col_name) : RMDBError("Ambiguous column: " + col_name) {}
-};
-
-class PageNotExistError : public RMDBError {
-   public:
-    PageNotExistError(const std::string &table_name, int page_no)
-        : RMDBError("Page " + std::to_string(page_no) + " in table " + table_name + "not exits") {}
 };

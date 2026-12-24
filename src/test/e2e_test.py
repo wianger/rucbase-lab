@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""
+端到端测试：覆盖官方用例之外的场景（重启、失败语句、断开连接、索引范围、并发一致性）。
+
+用法：python3 src/test/e2e_test.py [--build build] [unittest参数]
+每个测试使用独立的端口和数据库目录，可以同时运行多个进程。
+"""
+import os
+import random
+import sqlite3
+import sys
+import threading
+import time
+import unittest
+
+from rmdb_server import Server
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUILD = os.path.join(HERE, "../../build")
+STRESS_SECONDS = float(os.environ.get("STRESS_SECONDS", "4"))
+
+
+class E2ETest(unittest.TestCase):
+    def setUp(self):
+        self.server = Server(os.path.join(BUILD, "bin/rmdb"), os.path.join(BUILD, "e2e_test", self.id()))
+        self.server.start()
+        self.addCleanup(self.server.stop)
+
+    def client(self):
+        client = self.server.client()
+        self.addCleanup(client.close)
+        return client
+
+    def ok(self, client, *statements):
+        for sql in statements:
+            self.assertEqual(client.sql(sql), "", sql)
+
+    def restart(self):
+        self.assertEqual(self.server.stop(), 0)
+        self.server.start()
+
+    # ---------------------------------------------------------------- 持久化
+
+    def test_restart(self):
+        c = self.client()
+        self.ok(c, "create table t (id int, name char(8), score float);", "create index t (id);",
+                "create index t (name, id);")
+        for i in range(500):
+            self.ok(c, "insert into t values (%d, 'n%d', %d.5);" % (i, i % 7, i))
+        self.ok(c, "delete from t where id >= 100;")
+        self.restart()
+
+        c = self.client()
+        self.assertEqual(len(c.rows("select id from t;")), 100)
+        self.assertEqual(c.rows("select * from t where id = 42;"), [("42", "n0", "42.500000")])
+        # 重启后继续分配新页面，不能覆盖已有的页面
+        for i in range(1000, 1500):
+            self.ok(c, "insert into t values (%d, 'n%d', %d.5);" % (i, i % 7, i))
+        self.restart()
+
+        c = self.client()
+        self.assertEqual(len(c.rows("select id from t where id < 1000;")), 100)
+        self.assertEqual([int(r[0]) for r in c.rows("select id from t where id > 1400;")], list(range(1401, 1500)))
+        self.assertEqual(len(c.rows("select id from t where name = 'n3' and id < 100;")), 14)
+
+    def test_drop_and_recreate(self):
+        """文件句柄会被操作系统复用，旧文件的页面不能残留在缓冲池中"""
+        c = self.client()
+        for round_no in range(5):
+            self.ok(c, "create table a (x int);", "create index a (x);", "create table b (y int);")
+            for i in range(50):
+                self.ok(c, "insert into a values (%d);" % (i + round_no), "insert into b values (%d);" % i)
+            self.assertEqual(len(c.rows("select * from a where x >= 0;")), 50)
+            self.ok(c, "drop table a;", "drop table b;")
+        self.assertIn("Error", c.sql("select * from a;"))
+
+    # ---------------------------------------------------------------- 失败的语句
+
+    def test_errors_do_not_kill_server(self):
+        c = self.client()
+        self.ok(c, "create table t (id int, name char(4));", "insert into t values (1, 'a');")
+        for sql in ("selec * from t;", "select * from missing;", "select nope from t;", "select * from t where id = 'x';",
+                    "select * from t where name = 1;", "update t set id = 'x';", "insert into t values (1);",
+                    "insert into t values ('a', 'b');", "insert into t values (2, 'too long');",
+                    "create table t (id int);", "create table u (a int, a int);", "create index t (nope);",
+                    "drop index t (id);", "drop table missing;", "desc missing;", "select * from t, t;",
+                    "select * from t order by nope;", "select * from t where name = 'too long';"):
+            self.assertIn("Error", c.sql(sql), sql)
+        self.assertEqual(c.sql("-- comment only"), "")
+        self.assertEqual(c.rows("select * from t;"), [("1", "a")])
+
+    def test_unique_index(self):
+        c = self.client()
+        self.ok(c, "create table t (id int, v int);", "create index t (id);", "insert into t values (1, 1);",
+                "insert into t values (2, 2);")
+        self.assertIn("Error", c.sql("insert into t values (1, 9);"))
+        self.assertIn("Error", c.sql("update t set id = 1 where id = 2;"))
+        self.assertEqual(c.rows("select * from t;"), [("1", "1"), ("2", "2")])
+        self.assertEqual(c.rows("select * from t where id = 2;"), [("2", "2")])
+        # 已有重复值的列上不能创建索引，且失败后不留下任何文件
+        self.ok(c, "insert into t values (3, 2);")
+        self.assertIn("Error", c.sql("create index t (v);"))
+        self.ok(c, "delete from t where id = 3;", "create index t (v);")
+        self.assertEqual(c.rows("select * from t where v = 2;"), [("2", "2")])
+
+    def test_statement_atomicity(self):
+        """显式事务中，失败的语句被整体撤销，之前的语句不受影响"""
+        c = self.client()
+        self.ok(c, "create table t (id int, v int);", "create index t (id);")
+        self.ok(c, *["insert into t values (%d, 0);" % i for i in range(5)])
+        self.ok(c, "begin;", "insert into t values (10, 0);")
+        self.assertIn("Error", c.sql("update t set id = 7, v = 1;"))  # 第二行开始出现重复键
+        self.assertEqual(len(c.rows("select * from t where v = 0;")), 6)
+        self.assertEqual(c.rows("select * from t where id = 7;"), [])
+        self.assertEqual(len(c.rows("select * from t where id >= 0;")), 6)
+        self.ok(c, "commit;")
+        self.assertEqual(len(c.rows("select * from t;")), 6)
+
+    def test_malformed_statements_have_no_effect(self):
+        """无法识别的输入必须报错，不能被忽略后执行另一条含义不同的语句"""
+        c, other = self.client(), self.client()
+        self.ok(c, "create table t (id int, f float);", "insert into t values (1, 1.0);", "insert into t values (2, 2.0);")
+        for sql in ("delete from t where id = #1;", "delete from t; delete from t;", "delete from t where id = 1; x",
+                    "insert into t values (99999999999, 1.0);", "insert into t values (-2147483649, 1.0);",
+                    "insert into t values (3, 9%s.0);" % ("9" * 40), "insert into t values (3, 'a);", "/* unclosed"):
+            self.assertIn("Error", c.sql(sql), sql)
+            self.assertEqual(len(other.rows("select * from t;")), 2, sql)  # 错误不会影响后续语句以及其他连接
+        self.assertEqual(c.rows("select id from t where id != 1; -- trailing comment"), [("2",)])
+        self.ok(c, "insert into t values (2147483647, 1.0);", "insert into t values (-2147483648, 1.0);")
+        self.assertEqual(len(c.rows("select * from t;")), 4)
+
+    def test_oversized_definitions(self):
+        c = self.client()
+        for sql in ("create table t (a char(2147483647), b char(2147483647), c int);", "create table t (a char(513));",
+                    "create table t (a char(300), b char(300));", "create table t (a char(0));"):
+            self.assertIn("Error", c.sql(sql), sql)
+        self.ok(c, "create table t (a char(256), b char(256));")
+        self.assertIn("Error", c.sql("create index t (a, a);"))
+        self.ok(c, "create index t (a, b);")
+        self.ok(c, *["insert into t values ('%d', 'x');" % i for i in range(60)])
+        self.assertEqual(len(c.rows("select a from t where a >= '0';")), 60)
+
+    def test_index_files(self):
+        c = self.client()
+        # 表名和字段名拼接后相同的两个索引互不影响
+        self.ok(c, "create table a (b int, c int);", "create table a_b (c int);", "create index a (b, c);",
+                "create index a_b (c);", "insert into a values (1, 2);", "insert into a_b values (3);")
+        self.restart()
+        c = self.client()
+        self.assertEqual(c.rows("select * from a where b = 1;"), [("1", "2")])
+        self.assertEqual(c.rows("select * from a_b where c = 3;"), [("3",)])
+        # 文件名过长时失败，不影响表的使用
+        cols = ["c%d" % i for i in range(512)]
+        self.ok(c, "create table w (%s);" % ", ".join(col + " char(1)" for col in cols))
+        self.assertIn("Error", c.sql("create index w (%s);" % ", ".join(cols)))
+        self.ok(c, "create index w (%s);" % ", ".join(cols[:50]),
+                "insert into w values (%s);" % ", ".join(["'x'"] * 512))
+        self.restart()
+        self.assertIn("Total record(s): 1", self.client().sql("select c0 from w where c0 = 'x';"))
+
+    def test_database_is_exclusive(self):
+        other = Server(self.server.rmdb, self.server.workdir, fresh=False)
+        with self.assertRaisesRegex(RuntimeError, "rmdb exited"):
+            other.start()
+        self.ok(self.client(), "create table t (id int);")
+
+    def test_stale_files(self):
+        """异常退出残留的文件不影响创建同名的表和索引"""
+        for name in ("t", "t.id.idx"):
+            open(os.path.join(self.server.db_path, name), "w").close()
+        c = self.client()
+        self.ok(c, "create table t (id int);", "create index t (id);", "insert into t values (1);")
+        self.assertEqual(c.rows("select * from t where id = 1;"), [("1",)])
+
+    def test_out_of_file_descriptors(self):
+        """文件描述符用尽时服务端不能空转，连接关闭后恢复正常"""
+        with open(self.server.rmdb, "rb") as f:
+            if b"__asan_init" in f.read():
+                self.skipTest("AddressSanitizer itself aborts when it cannot create a pipe")
+        script = os.path.join(self.server.workdir, "rmdb_limited")
+        with open(script, "w") as f:
+            f.write('#!/bin/sh\nulimit -n 40\nexec "%s" "$@"\n' % self.server.rmdb)
+        os.chmod(script, 0o755)
+        with Server(script, os.path.join(self.server.workdir, "limited")) as server:
+            c = server.client()
+            conns = [server.client() for _ in range(38)]  # 不能超过文件描述符与监听队列的容量之和
+            time.sleep(1)
+            self.assertLess(os.path.getsize(os.path.join(server.workdir, "server.log")), 100000)
+            for conn in conns:
+                conn.close()
+            time.sleep(1.5)  # 每秒回收一次
+            self.assertLess(len(os.listdir("/proc/%d/fd" % server.process.pid)), 15)
+            self.ok(c, "create table t (id int);", "insert into t values (1);")
+            self.assertEqual(server.client().rows("select * from t;"), [("1",)])
+            self.assertEqual(server.stop(), 0)
+
+    def test_long_result(self):
+        """结果和字段内容都不会被截断"""
+        c = self.client()
+        text = "x" * 200
+        self.ok(c, "create table t (id int, s char(200));", *["insert into t values (%d, '%s');" % (i, text)
+                                                             for i in range(1000)])
+        self.assertEqual(c.rows("select * from t;"), [(str(i), text) for i in range(1000)])
+
+    def test_syntax_error_message(self):
+        c = self.client()
+        self.assertIn("syntax error, unexpected FROM", c.sql("select from t;"))
+        self.assertIn("unexpected character: #", c.sql("select # from t;"))
+        self.assertIn("unclosed comment", c.sql("/* x"))
+        self.assertIn("SELECT selector", c.sql("help;"))
+
+    # ---------------------------------------------------------------- 事务
+
+    def test_rollback(self):
+        c = self.client()
+        self.ok(c, "create table t (id int, v int);", "create index t (id);")
+        self.ok(c, *["insert into t values (%d, %d);" % (i, i) for i in range(20)])
+        self.ok(c, "begin;", "delete from t where id < 10;", "insert into t values (3, 33);",
+                "update t set id = 100 where id = 15;", "update t set id = 15 where id = 100;",
+                "update t set id = 200 where id = 16;", "delete from t where id = 3;", "abort;")
+        expected = [(str(i), str(i)) for i in range(20)]
+        self.assertEqual(sorted(c.rows("select * from t;")), sorted(expected))
+        self.assertEqual(c.rows("select * from t where id >= 0;"), expected)
+
+    def test_create_index_after_write(self):
+        """事务修改过的表不能创建索引：DDL不支持回滚，而撤销修改可能恢复出重复的键"""
+        c = self.client()
+        self.ok(c, "create table t (id int);", "insert into t values (1);", "insert into t values (1);")
+        self.ok(c, "begin;", "delete from t;")
+        self.assertIn("Error", c.sql("create index t (id);"))
+        self.ok(c, "abort;")
+        self.assertEqual(c.rows("select * from t where id = 1;"), [("1",), ("1",)])
+
+    def test_disconnect_rolls_back(self):
+        a, b = self.client(), self.client()
+        self.ok(b, "create table t (id int);")
+        self.ok(a, "begin;", "insert into t values (1);")
+        self.assertEqual(b.sql("select * from t;"), "abort\n")
+        a.close()
+        deadline = time.time() + 5
+        while b.sql("select * from t;") == "abort\n":
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.01)
+        self.assertEqual(b.rows("select * from t;"), [])
+
+    def test_shutdown_with_open_transaction(self):
+        a = self.client()
+        self.ok(a, "create table t (id int);", "insert into t values (1);", "begin;", "insert into t values (2);")
+        self.restart()
+        self.assertEqual(self.client().rows("select * from t;"), [("1",)])
+
+    def test_uncommitted_delete_keeps_slot(self):
+        """未提交的删除释放的槽位不能被其他事务占用，否则无法回滚"""
+        a, b = self.client(), self.client()
+        self.ok(a, "create table t (id int);", "insert into t values (1);", "insert into t values (2);")
+        self.ok(a, "begin;", "delete from t where id = 1;")
+        for i in range(3, 6):
+            b.sql("insert into t values (%d);" % i)
+        self.ok(a, "abort;")
+        rows = sorted(a.rows("select * from t;"))
+        self.assertIn(("1",), rows)
+        self.assertEqual(len(rows), len(set(rows)))
+
+    def test_gap_lock(self):
+        a, b = self.client(), self.client()
+        self.ok(a, "create table t (id int);", "create index t (id);")
+        self.ok(a, *["insert into t values (%d);" % i for i in (10, 20, 30, 40)])
+        self.ok(a, "begin;")
+        self.assertEqual(len(a.rows("select * from t where id > 10 and id < 25;")), 1)
+        self.assertEqual(b.sql("insert into t values (22);"), "abort\n")   # 范围之内
+        self.assertEqual(b.sql("delete from t where id = 20;"), "abort\n")
+        self.ok(b, "insert into t values (35);", "insert into t values (5);")  # 范围之外不受影响
+        self.assertEqual(len(a.rows("select * from t where id > 10 and id < 25;")), 1)
+        self.assertEqual(a.rows("select * from t where id = 50;"), [])     # 查询不存在的键
+        self.assertEqual(b.sql("insert into t values (50);"), "abort\n")
+        self.ok(a, "commit;")
+        self.ok(b, "insert into t values (22);", "insert into t values (50);")
+
+    # ---------------------------------------------------------------- 协议
+
+    def test_request_framing(self):
+        c = self.client()
+        self.ok(c, "create table t (id int);")
+        c.send_raw(b"insert into t val")
+        time.sleep(0.05)
+        c.send_raw(b"ues (1);\0insert into t values (2);\0select * from t;\0")
+        self.assertEqual([c.recv(), c.recv()], ["", ""])
+        self.assertIn("Total record(s): 2", c.recv())
+
+    # ---------------------------------------------------------------- 查询结果的正确性
+
+    def test_random_sql_matches_sqlite(self):
+        """随机生成的语句，执行结果与SQLite一致"""
+        for seed in range(12):
+            with self.subTest(seed=seed), sqlite3.connect(":memory:", isolation_level=None) as model:
+                self.compare_with_sqlite(random.Random(seed), model)
+
+    def compare_with_sqlite(self, rng, model):
+        self.restart()
+        c = self.client()
+        for name in ("a", "b", "d"):
+            c.sql("drop table %s;" % name)
+        types = {"int": lambda: str(rng.choice([rng.randrange(-4, 9), rng.randrange(-4, 9), 2**31 - 1, -2**31])),
+                 "float": lambda: rng.choice(["%d.25", "%d.5", "%d"]) % rng.randrange(-3, 6),
+                 "char(3)": lambda: "'%s'" % "".join(rng.choices("ab ", k=rng.randrange(4)))}
+        affinity = {"int": "integer", "float": "real", "char(3)": "text"}
+        tables = {name: [(name + str(i), rng.choice(list(types))) for i in range(rng.randrange(1, 5))]
+                  for name in ("a", "b", "d")}
+        indexes, in_txn = set(), False
+
+        def both(sql, model_sql=None):
+            """两者同时成功或同时失败"""
+            try:
+                model.execute(model_sql or sql)
+                failed = False
+            except sqlite3.Error:
+                failed = True
+            reply = c.sql(sql)
+            self.assertEqual(reply.startswith("Error"), failed, (sql, reply))
+            return not failed
+
+        def where(names):
+            conds = []
+            for _ in range(rng.randrange(4)):
+                col, kind = rng.choice([col for name in names for col in tables[name]])
+                others = [other for name in names for other, other_kind in tables[name] if other_kind == kind]
+                conds.append("%s %s %s" % (col, rng.choice(["=", "=", "<", ">", "<=", ">=", "<>"]),
+                                           rng.choice(others) if rng.random() < 0.3 else types[kind]()))
+            return " where " + " and ".join(conds) if conds else ""
+
+        for name, cols in tables.items():
+            self.assertTrue(both("create table %s (%s);" % (name, ", ".join("%s %s" % col for col in cols)),
+                                 "create table %s (%s)" % (name, ", ".join(n + " " + affinity[k] for n, k in cols))))
+        for _ in range(200):
+            name = rng.choice(list(tables))
+            cols = tables[name]
+            some = rng.sample(cols, rng.randrange(1, len(cols) + 1))
+            action = rng.choices(["insert", "index", "delete", "update", "txn", "select"], [40, 8, 6, 10, 8, 28])[0]
+            if action == "insert":
+                both("insert into %s values (%s);" % (name, ", ".join(types[kind]() for _, kind in cols)))
+            elif action == "index" and not in_txn:  # DDL不支持回滚
+                key = ", ".join(col for col, _ in some)
+                if key in indexes:
+                    both("drop index %s (%s);" % (name, key), 'drop index "%s"' % key)
+                    indexes.remove(key)
+                elif both("create index %s (%s);" % (name, key),
+                          'create unique index "%s" on %s (%s)' % (key, name, key)):
+                    indexes.add(key)
+            elif action == "delete":
+                both("delete from %s%s;" % (name, where([name])))
+            elif action == "update":
+                values = ", ".join("%s = %s" % (col, types[kind]()) for col, kind in some)
+                both("update %s set %s%s;" % (name, values, where([name])))
+            elif action == "txn":
+                both(rng.choice(["commit;", "rollback;"]) if in_txn else "begin;")
+                in_txn = not in_txn
+            elif action == "select":
+                names = rng.sample(list(tables), rng.randrange(1, 4))
+                picked = [col for table in names for col, _ in tables[table]]
+                picked = rng.sample(picked, rng.randrange(1, len(picked) + 1))
+                sql = "select %s from %s%s order by %s" % (", ".join(picked), ", ".join(names), where(names), picked[0])
+                expected = [tuple("%f" % v if isinstance(v, float) else str(v).strip() for v in row)
+                            for row in model.execute(sql)]
+                actual = c.rows(sql + ";")
+                self.assertEqual([row[0] for row in actual], [row[0] for row in expected], sql)
+                self.assertEqual(sorted(actual), sorted(expected), sql)
+
+    def test_join_and_sort(self):
+        c = self.client()
+        self.ok(c, "create table a (id int, x int);", "create table b (id int, y int);", "create table e (z int);")
+        self.assertEqual(c.rows("select * from a, b;"), [])
+        self.ok(c, *["insert into a values (%d, %d);" % (i, i % 3) for i in range(6)])
+        self.assertEqual(c.rows("select * from a, b;"), [])
+        self.ok(c, *["insert into b values (%d, %d);" % (i, 9 - i) for i in range(0, 6, 2)])
+        self.assertEqual(sorted(c.rows("select a.id, x, y from a, b where a.id = b.id;")),
+                         [("0", "0", "9"), ("2", "2", "7"), ("4", "1", "5")])
+        self.assertEqual(len(c.rows("select * from a, b;")), 18)
+        self.assertEqual(len(c.rows("select * from a, b where a.id < b.id;")), 6)
+        self.assertEqual(len(c.rows("select * from a, b where b.id > a.id and b.y = b.y;")), 6)
+        self.assertEqual(c.rows("select * from a, b, e where a.id = b.id;"), [])
+        self.assertEqual([r[0] for r in c.rows("select y from b order by y;")], ["5", "7", "9"])
+        self.assertEqual([r[0] for r in c.rows("select id from a order by id desc;")], list("543210"))
+        self.assertEqual([r[0] for r in c.rows("select x from a, b where a.id = b.id order by y;")], ["1", "2", "0"])
+        self.assertIn("Error", c.sql("select * from a, b order by id;"))
+
+    def test_join_order(self):
+        """from中的顺序不影响结果，也不会因为先连接无关的表而丢失或重复应用条件"""
+        c = self.client()
+        self.ok(c, "create table a (x int);", "create table b (x int, y int);", "create table d (y int, z float);")
+        self.ok(c, *["insert into a values (%d);" % i for i in range(4)])
+        self.ok(c, *["insert into b values (%d, %d);" % (i, i * 10) for i in range(6)])
+        self.ok(c, *["insert into d values (%d, %d.5);" % (i * 10, i) for i in range(2, 8)])
+        where = "where d.y = b.y and b.x = a.x and z < 3 and b.x >= a.x"
+        for tabs in ("a, b, d", "a, d, b", "d, a, b", "b, d, a", "a join b join d"):
+            self.assertEqual(c.rows("select a.x, z from %s %s;" % (tabs, where)), [("2", "2.500000")], tabs)
+        # e与其他表之间没有条件
+        self.ok(c, "create table e (v int);", "insert into e values (7);", "insert into e values (8);")
+        for tabs in ("e, a, b, d", "a, e, d, b"):
+            self.assertEqual(sorted(c.rows("select v, z from %s %s;" % (tabs, where))),
+                             [("7", "2.500000"), ("8", "2.500000")], tabs)
+
+    def test_int_literal_to_float(self):
+        c = self.client()
+        self.ok(c, "create table t (f float, i int);", "create index t (f);", "insert into t values (2, 1);",
+                "insert into t values (3.5, 2);", "update t set f = -4 where f = 2;")
+        self.assertEqual(c.rows("select f from t where f < 3;"), [("-4.000000",)])
+        self.assertEqual(c.rows("select f from t where f > 3;"), [("3.500000",)])
+        for sql in ("insert into t values (1.0, 2.0);", "select * from t where i = 2.0;",
+                    "select * from t where i = f;"):  # 其他方向的转换会丢失精度，不允许
+            self.assertIn("Incompatible type", c.sql(sql), sql)
+
+    def test_multi_block_join(self):
+        """左表超过连接缓冲区（1MB）时分为多个块处理"""
+        c = self.client()
+        self.ok(c, "create table a (id int, pad char(500));", "create table b (k int, pad2 char(500));")
+        self.ok(c, *["insert into a values (%d, 'x');" % i for i in range(2500)])
+        self.ok(c, *["insert into b values (%d, 'y');" % i for i in range(0, 5000, 100)])
+        self.assertEqual(sorted(int(r[0]) for r in c.rows("select id from a, b where a.id = b.k;")),
+                         list(range(0, 2500, 100)))
+        self.assertIn("Total record(s): 125000\n", c.sql("select k from a, b;"))
+
+    # ---------------------------------------------------------------- 并发
+
+    def test_concurrent_ddl(self):
+        """DDL与DML并发执行时，语句要么成功，要么返回错误，服务端不会崩溃"""
+        stop = time.time() + STRESS_SECONDS / 2
+        errors = []
+        self.ok(self.client(), "create table t (id int);")
+
+        def run(worker):
+            rng = random.Random(worker)
+            client = self.server.client()
+            try:
+                while time.time() < stop:
+                    client.sql(rng.choice(["create table t (id int);", "drop table t;", "create index t (id);",
+                                           "drop index t (id);", "begin;", "commit;", "abort;", "show tables;",
+                                           "select * from t where id > 5;", "delete from t;"]
+                                          + ["insert into t values (%d);" % rng.randrange(50)] * 8))
+                client.sql("abort;")
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e))
+            finally:
+                client.close()
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.restart()
+        c = self.client()
+        c.sql("create table t (id int);")
+        c.sql("create index t (id);")
+        self.assertEqual(sorted(c.rows("select * from t;")), sorted(c.rows("select * from t where id >= 0;")))
+
+    def test_concurrent_consistency(self):
+        """
+        并发执行转账、插入删除、扫描：
+          * 每个已提交的事务看到的总余额不变（可串行化）
+          * 结束后全表扫描与索引扫描的结果一致
+        """
+        accounts, workers = 30, 8
+        c = self.client()
+        self.ok(c, "create table t (id int, v int);", "create index t (id);")
+        self.ok(c, *["insert into t values (%d, 100);" % (i * 10) for i in range(accounts)])
+        stop = time.time() + STRESS_SECONDS
+        errors, commits, aborts = [], [0] * workers, [0] * workers
+
+        def run(worker):
+            rng = random.Random(worker)
+            client = self.server.client()
+
+            def execute(sql):
+                reply = client.sql(sql)
+                if reply == "abort\n":
+                    raise InterruptedError
+                assert "Error" not in reply, (sql, reply)
+                return reply
+
+            def total(sql):
+                execute("begin;")
+                reply = execute(sql)
+                rows = [line.strip("|").split("|") for line in reply.splitlines() if line.startswith("|")][1:]
+                execute("commit;")
+                assert sum(int(r[1]) for r in rows) == accounts * 100, reply
+
+            def transfer():
+                src, dst = rng.sample(range(accounts), 2)
+                execute("begin;")
+                values = []
+                for account in (src, dst):
+                    reply = execute("select v from t where id = %d;" % (account * 10))
+                    values.append(int([l for l in reply.splitlines() if l.startswith("|")][1].strip("| ")))
+                execute("update t set v = %d where id = %d;" % (values[0] - 1, src * 10))
+                execute("update t set v = %d where id = %d;" % (values[1] + 1, dst * 10))
+                execute("commit;" if rng.random() < 0.8 else "abort;")
+
+            def move_key():  # 拆分账户到新的键再合并回来，或者中途回滚
+                key = rng.randrange(accounts * 10)
+                if key % 10 == 0:
+                    return
+                execute("begin;")
+                execute("insert into t values (%d, 0);" % key)
+                execute("update t set id = %d where id = %d;" % (key + 1000, key))
+                execute("delete from t where id = %d;" % (key + 1000))
+                execute(rng.choice(["commit;", "abort;"]))
+
+            try:
+                while time.time() < stop:
+                    try:
+                        rng.choice([transfer, transfer, transfer, move_key,
+                                    lambda: total("select * from t where id >= 0;"),
+                                    lambda: total("select * from t;")])()
+                        commits[worker] += 1
+                    except InterruptedError:
+                        aborts[worker] += 1
+            except Exception as e:  # noqa: BLE001 线程中的异常需要转交给主线程
+                errors.append(repr(e))
+            finally:
+                client.close()
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertGreater(sum(commits), workers)
+        print("commits=%d aborts=%d" % (sum(commits), sum(aborts)), file=sys.stderr)
+        for _ in range(2):  # 重启前后各检查一次
+            c = self.client()
+            table, index = c.rows("select * from t;"), c.rows("select * from t where id >= 0;")
+            self.assertEqual(sorted(table), sorted(index))
+            self.assertEqual([int(r[0]) for r in index], [i * 10 for i in range(accounts)])
+            self.assertEqual(sum(int(r[1]) for r in table), accounts * 100)
+            self.restart()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2 and sys.argv[1] == "--build":
+        BUILD = os.path.abspath(sys.argv[2])
+        del sys.argv[1:3]
+    unittest.main()

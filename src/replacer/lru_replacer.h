@@ -11,37 +11,28 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include <list>
-#include <mutex>  
-#include <vector>
+#include <mutex>
+#include <unordered_map>
 
-#include "common/config.h"
 #include "replacer/replacer.h"
-#include "unordered_map"
 
-/*
-LRUReplacer实现了LRU替换策略
-*/
+/* LRU替换策略，管理没有被pin的帧 */
 class LRUReplacer : public Replacer {
    public:
-    /**
-     * @description: 创建一个新的LRUReplacer
-     * @param {size_t} num_pages LRUReplacer最多需要存储的page数量
-     */
-    explicit LRUReplacer(size_t num_pages);
+    /* num_pages为最多需要管理的帧数，与缓冲池的容量相同 */
+    explicit LRUReplacer(size_t num_pages) : max_size_(num_pages) { LRUhash_.reserve(num_pages); }
 
-    ~LRUReplacer();
+    bool victim(frame_id_t* frame_id) override;
 
-    bool victim(frame_id_t *frame_id);
+    void pin(frame_id_t frame_id) override;
 
-    void pin(frame_id_t frame_id);
+    void unpin(frame_id_t frame_id) override;
 
-    void unpin(frame_id_t frame_id);
-
-    size_t Size();
+    size_t Size() override;
 
    private:
-    std::mutex latch_;                  // 互斥锁
-    std::list<frame_id_t> LRUlist_;     // 按加入的时间顺序存放unpinned pages的frame id，首部表示最近被访问
-    std::unordered_map<frame_id_t, std::list<frame_id_t>::iterator> LRUhash_;   // frame_id_t -> unpinned pages的frame id
-    size_t max_size_;   // 最大容量（与缓冲池的容量相同）
+    std::mutex latch_;
+    std::list<frame_id_t> LRUlist_;                                            // 首部是最近被unpin的，尾部最先被淘汰
+    std::unordered_map<frame_id_t, std::list<frame_id_t>::iterator> LRUhash_;  // 帧在LRUlist_中的位置
+    size_t max_size_;
 };

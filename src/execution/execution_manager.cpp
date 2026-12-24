@@ -10,183 +10,120 @@ See the Mulan PSL v2 for more details. */
 
 #include "execution_manager.h"
 
-#include "executor_delete.h"
-#include "executor_index_scan.h"
-#include "executor_insert.h"
-#include "executor_nestedloop_join.h"
-#include "executor_projection.h"
-#include "executor_seq_scan.h"
-#include "executor_update.h"
-#include "index/ix.h"
+#include <fstream>
+
+#include "analyze/analyze.h"
+#include "optimizer/planner.h"
 #include "record_printer.h"
+#include "transaction/transaction_manager.h"
 
-const char *help_info = "Supported SQL syntax:\n"
-                   "  command ;\n"
-                   "command:\n"
-                   "  CREATE TABLE table_name (column_name type [, column_name type ...])\n"
-                   "  DROP TABLE table_name\n"
-                   "  CREATE INDEX table_name (column_name)\n"
-                   "  DROP INDEX table_name (column_name)\n"
-                   "  INSERT INTO table_name VALUES (value [, value ...])\n"
-                   "  DELETE FROM table_name [WHERE where_clause]\n"
-                   "  UPDATE table_name SET column_name = value [, column_name = value ...] [WHERE where_clause]\n"
-                   "  SELECT selector FROM table_name [WHERE where_clause]\n"
-                   "type:\n"
-                   "  {INT | FLOAT | CHAR(n)}\n"
-                   "where_clause:\n"
-                   "  condition [AND condition ...]\n"
-                   "condition:\n"
-                   "  column op {column | value}\n"
-                   "column:\n"
-                   "  [table_name.]column_name\n"
-                   "op:\n"
-                   "  {= | <> | < | > | <= | >=}\n"
-                   "selector:\n"
-                   "  {* | column [, column ...]}\n";
+namespace {
 
-// 主要负责执行DDL语句
-void QlManager::run_mutli_query(std::shared_ptr<Plan> plan, Context *context){
-    if (auto x = std::dynamic_pointer_cast<DDLPlan>(plan)) {
-        switch(x->tag) {
-            case T_CreateTable:
-            {
-                sm_manager_->create_table(x->tab_name_, x->cols_, context);
-                break;
-            }
-            case T_DropTable:
-            {
-                sm_manager_->drop_table(x->tab_name_, context);
-                break;
-            }
-            case T_CreateIndex:
-            {
-                sm_manager_->create_index(x->tab_name_, x->tab_col_names_, context);
-                break;
-            }
-            case T_DropIndex:
-            {
-                sm_manager_->drop_index(x->tab_name_, x->tab_col_names_, context);
-                break;
-            }
-            default:
-                throw InternalError("Unexpected field type");
-                break;  
-        }
+const char* const HELP_INFO =
+    "Supported SQL syntax:\n"
+    "  command ;\n"
+    "command:\n"
+    "  HELP\n"
+    "  SHOW TABLES\n"
+    "  DESC table_name\n"
+    "  CREATE TABLE table_name (column_name type [, column_name type ...])\n"
+    "  DROP TABLE table_name\n"
+    "  CREATE INDEX table_name (column_name [, column_name ...])\n"
+    "  DROP INDEX table_name (column_name [, column_name ...])\n"
+    "  INSERT INTO table_name VALUES (value [, value ...])\n"
+    "  DELETE FROM table_name [WHERE where_clause]\n"
+    "  UPDATE table_name SET column_name = value [, column_name = value ...] [WHERE where_clause]\n"
+    "  SELECT selector FROM table_name [, table_name ...] [WHERE where_clause] [ORDER BY column [ASC | DESC]]\n"
+    "  {BEGIN | COMMIT | ABORT | ROLLBACK}\n"
+    "type:\n"
+    "  {INT | FLOAT | CHAR(n)}\n"
+    "where_clause:\n"
+    "  condition [AND condition ...]\n"
+    "condition:\n"
+    "  column op {column | value}\n"
+    "column:\n"
+    "  [table_name.]column_name\n"
+    "op:\n"
+    "  {= | <> | != | < | > | <= | >=}\n"
+    "selector:\n"
+    "  {* | column [, column ...]}\n";
+
+std::string to_string(const char* data, const ColMeta& col) {
+    switch (col.type) {
+        case TYPE_INT:
+            return std::to_string(ix_load<int>(data));
+        case TYPE_FLOAT:
+            return std::to_string(ix_load<float>(data));
+        default:
+            return std::string(data, strnlen(data, col.len));
     }
 }
 
-// 执行help; show tables; desc table; begin; commit; abort;语句
-void QlManager::run_cmd_utility(std::shared_ptr<Plan> plan, txn_id_t *txn_id, Context *context) {
-    if (auto x = std::dynamic_pointer_cast<OtherPlan>(plan)) {
-        switch(x->tag) {
-            case T_Help:
-            {
-                memcpy(context->data_send_ + *(context->offset_), help_info, strlen(help_info));
-                *(context->offset_) = strlen(help_info);
-                break;
-            }
-            case T_ShowTable:
-            {
-                sm_manager_->show_tables(context);
-                break;
-            }
-            case T_DescTable:
-            {
-                sm_manager_->desc_table(x->tab_name_, context);
-                break;
-            }
-            case T_Transaction_begin:
-            {
-                // 显示开启一个事务
-                context->txn_->set_txn_mode(true);
-                break;
-            }  
-            case T_Transaction_commit:
-            {
-                context->txn_ = txn_mgr_->get_transaction(*txn_id);
-                txn_mgr_->commit(context->txn_, context->log_mgr_);
-                break;
-            }    
-            case T_Transaction_rollback:
-            {
-                context->txn_ = txn_mgr_->get_transaction(*txn_id);
-                txn_mgr_->abort(context->txn_, context->log_mgr_);
-                break;
-            }    
-            case T_Transaction_abort:
-            {
-                context->txn_ = txn_mgr_->get_transaction(*txn_id);
-                txn_mgr_->abort(context->txn_, context->log_mgr_);
-                break;
-            }     
-            default:
-                throw InternalError("Unexpected field type");
-                break;                        
-        }
-
+void print_result(AbstractExecutor& plan, Context* context) {
+    std::vector<std::string> row;
+    for (auto& col : plan.cols()) {
+        row.push_back(col.name);
     }
-}
-
-// 执行select语句，select语句的输出除了需要返回客户端外，还需要写入output.txt文件中
-void QlManager::select_from(std::unique_ptr<AbstractExecutor> executorTreeRoot, std::vector<TabCol> sel_cols, 
-                            Context *context) {
-    std::vector<std::string> captions;
-    captions.reserve(sel_cols.size());
-    for (auto &sel_col : sel_cols) {
-        captions.push_back(sel_col.col_name);
-    }
-
-    // Print header into buffer
-    RecordPrinter rec_printer(sel_cols.size());
-    rec_printer.print_separator(context);
-    rec_printer.print_record(captions, context);
-    rec_printer.print_separator(context);
-    // print header into file
-    std::fstream outfile;
-    outfile.open("output.txt", std::ios::out | std::ios::app);
-    outfile << "|";
-    for(int i = 0; i < captions.size(); ++i) {
-        outfile << " " << captions[i] << " |";
-    }
-    outfile << "\n";
-
-    // Print records
+    RecordPrinter printer(row.size(), context);
+    printer.print_header(row);
+    // 先写入内存，语句执行成功后再一次性追加到文件：执行过程中事务可能因锁冲突回滚
+    std::string output = output_line(row);
     size_t num_rec = 0;
-    // 执行query_plan
-    for (executorTreeRoot->beginTuple(); !executorTreeRoot->is_end(); executorTreeRoot->nextTuple()) {
-        auto Tuple = executorTreeRoot->Next();
-        std::vector<std::string> columns;
-        for (auto &col : executorTreeRoot->cols()) {
-            std::string col_str;
-            char *rec_buf = Tuple->data + col.offset;
-            if (col.type == TYPE_INT) {
-                col_str = std::to_string(*(int *)rec_buf);
-            } else if (col.type == TYPE_FLOAT) {
-                col_str = std::to_string(*(float *)rec_buf);
-            } else if (col.type == TYPE_STRING) {
-                col_str = std::string((char *)rec_buf, col.len);
-                col_str.resize(strlen(col_str.c_str()));
-            }
-            columns.push_back(col_str);
+    for (plan.beginTuple(); !plan.is_end(); plan.nextTuple()) {
+        auto tuple = plan.Next();
+        for (size_t i = 0; i < row.size(); i++) {
+            row[i] = to_string(tuple->data + plan.cols()[i].offset, plan.cols()[i]);
         }
-        // print record into buffer
-        rec_printer.print_record(columns, context);
-        // print record into file
-        outfile << "|";
-        for(int i = 0; i < columns.size(); ++i) {
-            outfile << " " << columns[i] << " |";
-        }
-        outfile << "\n";
+        printer.print_record(row);
+        output += output_line(row);
         num_rec++;
     }
-    outfile.close();
-    // Print footer into buffer
-    rec_printer.print_separator(context);
-    // Print record count into buffer
-    RecordPrinter::print_record_count(num_rec, context);
+    std::ofstream("output.txt", std::ios::app) << output;
+    printer.print_separator();
+    printer.print_record_count(num_rec);
 }
 
-// 执行DML语句
-void QlManager::run_dml(std::unique_ptr<AbstractExecutor> exec){
-    exec->Next();
+struct StatementExecutor {
+    SmManager* sm;
+    Context* context;
+
+    void operator()(std::monostate) {}
+
+    void operator()(Help&) { context->result_ = HELP_INFO; }
+
+    void operator()(ShowTables&) { sm->show_tables(context); }
+
+    void operator()(DescTable& stmt) { sm->desc_table(stmt.tab_name, context); }
+
+    void operator()(TxnBegin&) { context->txn_->set_txn_mode(true); }
+
+    void operator()(TxnCommit&) { context->txn_mgr_->commit(context->txn_); }
+
+    void operator()(TxnAbort&) { context->txn_mgr_->abort(context->txn_); }
+
+    void operator()(CreateTable& stmt) { sm->create_table(stmt.tab_name, stmt.cols, context); }
+
+    void operator()(DropTable& stmt) { sm->drop_table(stmt.tab_name, context); }
+
+    void operator()(CreateIndex& stmt) { sm->create_index(stmt.tab_name, stmt.col_names, context); }
+
+    void operator()(DropIndex& stmt) { sm->drop_index(stmt.tab_name, stmt.col_names, context); }
+
+    void operator()(SelectStmt& stmt) {
+        analyze(sm->db_, stmt);
+        print_result(*make_plan(sm, stmt, context), context);
+    }
+
+    /* insert、delete、update */
+    template <typename DmlStmt>
+    void operator()(DmlStmt& stmt) {
+        analyze(sm->db_, stmt);
+        make_plan(sm, stmt, context)->Next();
+    }
+};
+
+}  // namespace
+
+void execute_statement(SmManager* sm, Statement& stmt, Context* context) {
+    std::visit(StatementExecutor{sm, context}, stmt);
 }

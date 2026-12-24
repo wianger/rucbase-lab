@@ -10,51 +10,11 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include <cassert>
-#include <cstring>
-#include <memory>
-#include <string>
-#include <vector>
+#include "parser/ast.h"
+#include "system/sm_meta.h"
 
-#include "parser/parser.h"
-#include "system/sm.h"
-#include "common/common.h"
-
-class Query{
-    public:
-    std::shared_ptr<ast::TreeNode> parse;
-    // TODO jointree
-    // where条件
-    std::vector<Condition> conds;
-    // 投影列
-    std::vector<TabCol> cols;
-    // 表名
-    std::vector<std::string> tables;
-    // update 的set 值
-    std::vector<SetClause> set_clauses;
-    //insert 的values值
-    std::vector<Value> values;
-
-    Query(){}
-
-};
-
-class Analyze
-{
-private:
-    SmManager *sm_manager_;
-public:
-    Analyze(SmManager *sm_manager) : sm_manager_(sm_manager){}
-    ~Analyze(){}
-
-    std::shared_ptr<Query> do_analyze(std::shared_ptr<ast::TreeNode> root);
-
-private:
-    TabCol check_column(const std::vector<ColMeta> &all_cols, TabCol target);
-    void get_all_cols(const std::vector<std::string> &tab_names, std::vector<ColMeta> &all_cols);
-    void get_clause(const std::vector<std::shared_ptr<ast::BinaryExpr>> &sv_conds, std::vector<Condition> &conds);
-    void check_clause(const std::vector<std::string> &tab_names, std::vector<Condition> &conds);
-    Value convert_sv_value(const std::shared_ptr<ast::Value> &sv_val);
-    CompOp convert_sv_comp_op(ast::SvCompOp op);
-};
-
+/* 语义检查：补全字段的表名，展开select *，检查字段和类型，把常量转换为字段的类型。直接修改stmt */
+void analyze(DbMeta& db, InsertStmt& stmt);
+void analyze(DbMeta& db, DeleteStmt& stmt);
+void analyze(DbMeta& db, UpdateStmt& stmt);
+void analyze(DbMeta& db, SelectStmt& stmt);

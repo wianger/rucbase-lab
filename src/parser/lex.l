@@ -1,115 +1,97 @@
-    /* keywords are case insensitive */
-%option caseless
-    /* we don't need yywrap() function */
-%option noyywrap
-    /* we don't need yyunput() function */
-%option nounput
-    /* we don't need input() function */
-%option noinput
-    /* enable location */
-%option bison-bridge
-%option bison-locations
+%option caseless reentrant noyywrap nounput noinput nodefault
 
 %{
-#include "ast.h"
+#include <climits>
+#include <cmath>
+#include <cstdlib>
+#include <memory>
+
 #include "yacc.tab.h"
-#include <iostream>
 
-// automatically update location
-#define YY_USER_ACTION \
-    yylloc->first_line = yylloc->last_line; \
-    yylloc->first_column = yylloc->last_column; \
-    for (int i = 0; yytext[i] != '\0'; i++) { \
-        if(yytext[i] == '\n') { \
-            yylloc->last_line++; \
-            yylloc->last_column = 1; \
-        } else { \
-            yylloc->last_column++; \
-        } \
-    }
-
+using Parser = yy::parser;
+#define YY_DECL Parser::symbol_type yylex(yyscan_t yyscanner)
 %}
 
-alpha [a-zA-Z]
-digit [0-9]
-white_space [ \t]+
-new_line "\r"|"\n"|"\r\n"
-sign "+"|"-"
-identifier {alpha}(_|{alpha}|{digit})*
-value_int {sign}?{digit}+
-value_float {sign}?{digit}+\.({digit}+)?
-value_string '[^']*'
-single_op ";"|"("|")"|","|"*"|"="|">"|"<"|"."
-
-%x STATE_COMMENT
+%x COMMENT
 
 %%
-    /* block comment */
-"/*" { BEGIN(STATE_COMMENT); }
-<STATE_COMMENT>"*/" { BEGIN(INITIAL); }
-<STATE_COMMENT>[^*] { /* ignore the text of the comment */ }
-<STATE_COMMENT>\* { /* ignore *'s that aren't part of */ }
-    /* single line comment */
-"--".* { /* ignore single line comment */ }
-    /* white space and new line */
-{white_space} { /* ignore white space */ }
-{new_line} { /* ignore new line */ }
-    /* keywords */
-"SHOW" { return SHOW; }
-"BEGIN" { return TXN_BEGIN; }
-"COMMIT" { return TXN_COMMIT; }
-"ABORT" { return TXN_ABORT; }
-"ROLLBACK" { return TXN_ROLLBACK; }
-"TABLES" { return TABLES; }
-"CREATE" { return CREATE; }
-"TABLE" { return TABLE; }
-"DROP" { return DROP; }
-"DESC" { return DESC; }
-"INSERT" { return INSERT; }
-"INTO" { return INTO; }
-"VALUES" { return VALUES; }
-"DELETE" { return DELETE; }
-"FROM" { return FROM; }
-"WHERE" { return WHERE; }
-"UPDATE" { return UPDATE; }
-"SET" { return SET; }
-"SELECT" { return SELECT; }
-"INT" { return INT; }
-"CHAR" { return CHAR; }
-"FLOAT" { return FLOAT; }
-"INDEX" { return INDEX; }
-"AND" { return AND; }
-"JOIN" {return JOIN;}
-"EXIT" { return EXIT; }
-"HELP" { return HELP; }
-"ORDER" { return ORDER; }
-"BY" {  return BY;  }
-"ASC" { return ASC; }
-    /* operators */
-">=" { return GEQ; }
-"<=" { return LEQ; }
-"<>" { return NEQ; }
-{single_op} { return yytext[0]; }
-    /* id */
-{identifier} {
-    yylval->sv_str = yytext;
-    return IDENTIFIER;
+"/*"                { BEGIN(COMMENT); }
+<COMMENT>"*/"       { BEGIN(INITIAL); }
+<COMMENT>[^*]+|"*"  { }
+<COMMENT><<EOF>>    { throw SyntaxError("unclosed comment"); }
+"--".*|[ \t\r\n]+   { }
+
+SHOW        { return Parser::make_SHOW(); }
+BEGIN       { return Parser::make_TXN_BEGIN(); }
+COMMIT      { return Parser::make_COMMIT(); }
+ABORT|ROLLBACK { return Parser::make_ABORT(); }
+TABLES      { return Parser::make_TABLES(); }
+CREATE      { return Parser::make_CREATE(); }
+TABLE       { return Parser::make_TABLE(); }
+DROP        { return Parser::make_DROP(); }
+DESC        { return Parser::make_DESC(); }
+INSERT      { return Parser::make_INSERT(); }
+INTO        { return Parser::make_INTO(); }
+VALUES      { return Parser::make_VALUES(); }
+DELETE      { return Parser::make_DELETE(); }
+FROM        { return Parser::make_FROM(); }
+WHERE       { return Parser::make_WHERE(); }
+UPDATE      { return Parser::make_UPDATE(); }
+SET         { return Parser::make_SET(); }
+SELECT      { return Parser::make_SELECT(); }
+INT         { return Parser::make_INT(); }
+CHAR        { return Parser::make_CHAR(); }
+FLOAT       { return Parser::make_FLOAT(); }
+INDEX       { return Parser::make_INDEX(); }
+AND         { return Parser::make_AND(); }
+JOIN        { return Parser::make_JOIN(); }
+HELP        { return Parser::make_HELP(); }
+ORDER       { return Parser::make_ORDER(); }
+BY          { return Parser::make_BY(); }
+ASC         { return Parser::make_ASC(); }
+
+">="        { return Parser::make_GEQ(); }
+"<="        { return Parser::make_LEQ(); }
+"<>"|"!="   { return Parser::make_NEQ(); }
+"<"         { return Parser::make_LT(); }
+">"         { return Parser::make_GT(); }
+"="         { return Parser::make_EQ(); }
+"("         { return Parser::make_LPAREN(); }
+")"         { return Parser::make_RPAREN(); }
+","         { return Parser::make_COMMA(); }
+"."         { return Parser::make_DOT(); }
+"*"         { return Parser::make_STAR(); }
+";"         { return Parser::make_SEMICOLON(); }
+
+[a-z][a-z0-9_]*     { return Parser::make_IDENTIFIER(yytext); }
+'[^']*'             { return Parser::make_VALUE_STRING(std::string(yytext + 1, yyleng - 2)); }
+[+-]?[0-9]+         {
+    errno = 0;
+    const long value = strtol(yytext, nullptr, 10);
+    if (errno == ERANGE || value < INT_MIN || value > INT_MAX) {
+        throw SyntaxError("integer out of range: " + std::string(yytext));
+    }
+    return Parser::make_VALUE_INT(static_cast<int>(value));
 }
-    /* literals */
-{value_int} {
-    yylval->sv_int = atoi(yytext);
-    return VALUE_INT;
+[+-]?[0-9]+\.[0-9]* {
+    const float value = strtof(yytext, nullptr);
+    if (std::isinf(value)) {
+        throw SyntaxError("float out of range: " + std::string(yytext));
+    }
+    return Parser::make_VALUE_FLOAT(value);
 }
-{value_float} {
-    yylval->sv_float = atof(yytext);
-    return VALUE_FLOAT;
-}
-{value_string} {
-    yylval->sv_str = std::string(yytext + 1, strlen(yytext) - 2);
-    return VALUE_STRING;
-}
-    /* EOF */
-<<EOF>> { return T_EOF; }
-    /* unexpected char */
-. { std::cerr << "Lexer Error: unexpected character " << yytext[0] << std::endl; }
+<<EOF>>             { return Parser::make_END(); }
+.                   { throw SyntaxError("unexpected character: " + std::string(yytext)); }
 %%
+
+Statement parse_sql(const std::string &sql) {
+    yyscan_t scanner;
+    if (yylex_init(&scanner) != 0) {
+        throw UnixError();
+    }
+    std::unique_ptr<void, decltype(&yylex_destroy)> guard(scanner, yylex_destroy);
+    yy_scan_bytes(sql.data(), static_cast<int>(sql.size()), scanner);
+    Statement result;
+    Parser(scanner, result).parse();
+    return result;
+}

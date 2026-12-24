@@ -10,19 +10,19 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include "rm_defs.h"
+#include "rm_file_handle.h"
 
-class RmFileHandle;
-
-class RmScan : public RecScan {
-    const RmFileHandle *file_handle_;
+/* 按顺序遍历表中的所有记录 */
+class RmScan {
+    const RmFileHandle* file_handle_;
     Rid rid_;
-public:
-    RmScan(const RmFileHandle *file_handle);
 
-    void next() override;
+   public:
+    explicit RmScan(const RmFileHandle* file_handle);
 
-    bool is_end() const override;
+    void next();
 
-    Rid rid() const override;
+    bool is_end() const { return rid_.page_no == RM_NO_PAGE; }
+
+    Rid rid() const { return rid_; }
 };

@@ -9,43 +9,44 @@ MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 See the Mulan PSL v2 for more details. */
 
 #pragma once
-#include "execution_defs.h"
-#include "execution_manager.h"
+
 #include "executor_abstract.h"
-#include "index/ix.h"
-#include "system/sm.h"
 
 class ProjectionExecutor : public AbstractExecutor {
    private:
-    std::unique_ptr<AbstractExecutor> prev_;        // 投影节点的儿子节点
-    std::vector<ColMeta> cols_;                     // 需要投影的字段
-    size_t len_;                                    // 字段总长度
-    std::vector<size_t> sel_idxs_;                  
+    std::unique_ptr<AbstractExecutor> prev_;
+    std::vector<ColMeta> cols_;     // 需要投影的字段
+    std::vector<int> src_offsets_;  // 各字段在子节点输出的元组中的偏移量
+    size_t len_ = 0;
 
    public:
-    ProjectionExecutor(std::unique_ptr<AbstractExecutor> prev, const std::vector<TabCol> &sel_cols) {
-        prev_ = std::move(prev);
-
-        size_t curr_offset = 0;
-        auto &prev_cols = prev_->cols();
-        for (auto &sel_col : sel_cols) {
-            auto pos = get_col(prev_cols, sel_col);
-            sel_idxs_.push_back(pos - prev_cols.begin());
-            auto col = *pos;
-            col.offset = curr_offset;
-            curr_offset += col.len;
+    ProjectionExecutor(std::unique_ptr<AbstractExecutor> prev, const std::vector<TabCol>& sel_cols)
+        : prev_(std::move(prev)) {
+        for (auto& sel_col : sel_cols) {
+            ColMeta col = find_col(prev_->cols(), sel_col);
+            src_offsets_.push_back(col.offset);
+            col.offset = static_cast<int>(len_);
+            len_ += col.len;
             cols_.push_back(col);
         }
-        len_ = curr_offset;
     }
 
-    void beginTuple() override {}
+    void beginTuple() override { prev_->beginTuple(); }
 
-    void nextTuple() override {}
+    void nextTuple() override { prev_->nextTuple(); }
+
+    bool is_end() const override { return prev_->is_end(); }
+
+    size_t tupleLen() const override { return len_; }
+
+    const std::vector<ColMeta>& cols() const override { return cols_; }
 
     std::unique_ptr<RmRecord> Next() override {
-        return nullptr;
+        auto src = prev_->Next();
+        auto record = std::make_unique<RmRecord>(static_cast<int>(len_));
+        for (size_t i = 0; i < cols_.size(); i++) {
+            memcpy(record->data + cols_[i].offset, src->data + src_offsets_[i], cols_[i].len);
+        }
+        return record;
     }
-
-    Rid &rid() override { return _abstract_rid; }
 };

@@ -12,11 +12,7 @@
 <!-- END doctoc generated TOC please keep comment here to allow auto update -->
 
 ## flex && bison文件的修改
-在parser子文件夹下涉及flex和bison文件的修改，开发者修改lex.l和yacc.y文件之后，需要通过以下命令重新生成对应文件：
-```bash
-flex --header-file=lex.yy.hpp -o lex.yy.cpp lex.l
-bison --defines=yacc.tab.hpp -o yacc.tab.cpp yacc.y
-```
+在parser子文件夹下涉及flex和bison文件的修改，开发者修改lex.l和yacc.y文件之后，只需要重新编译。CMake会自动调用flex和bison，并把生成的代码放在构建目录的`src`下，不需要手动生成，也不应提交生成的代码。
 
 ## 代码规范
 > 以VScode format配置为例

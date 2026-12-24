@@ -69,8 +69,8 @@ public:
 ### 测试点及分数
 
 ```bash
-cd src/test/transaction
-python transaction_test.py
+# 在项目根目录下执行，需要先编译全部目标
+python3 src/test/run_sql_tests.py commit_test abort_test
 ```
 
 本测试包含两个测试点，分别对事务的提交和回滚进行测试，测试点分数设置如下：
@@ -80,12 +80,12 @@ python transaction_test.py
 |  `commit_test`  |  事务的开始与提交  |  20  |
 |  `abort_test`  |  事务的开始与回滚  |  20  |
 
-你也可以通过单元测试文件来进行单个测试点的测试，使用方法如下：
+你也可以指定测试点的名称来进行单个测试点的测试，使用方法如下：
 
 ```bash
-cd src/test/transaction
-python transaction_unit_test.py <test_case_name>
-# The <test_case_name> should be one of the following options from the TESTS array:
+# 在项目根目录下执行，需要先编译全部目标
+python3 src/test/run_sql_tests.py <test_case_name>
+# The <test_case_name> should be one of the following options:
 # 'commit_test', 'abort_test', 'commit_index_test', 'abort_index_test'
 # Replace <test_case_name> with the desired test case name to run that specific test.
 ```
@@ -183,8 +183,8 @@ private:
 ### 测试点及分数
 
 ```bash
-cd src/test/concurrency
-python concurrency_test.py
+# 在项目根目录下执行，需要先编译全部目标
+python3 src/test/run_sql_tests.py concurrency_read dirty lost_update unrepeatable
 ```
 
 本测试包含六个测试点考虑，对应不同的数据异常：
@@ -198,17 +198,15 @@ python concurrency_test.py
 | `unrepeatable_read_test` | 不可重复读    | 10 |
 | `unrepeatable_read_test_hard` | 不可重复读    | 10 |
 
-你也可以通过单元测试文件来进行针对上述六个测试点的单独测试，使用方法如下：
+你也可以指定测试点的名称来进行针对上述六个测试点的单独测试，使用方法如下：
 
 ```bash
-cd src/test/concurrency
-python concurrency_unit_test.py <test_case_name>
-# Run the unit test script with a specific test case name
-# The <test_case_name> should be one of the following options from the TESTS dictionary:
+# 在项目根目录下执行，需要先编译全部目标
+python3 src/test/run_sql_tests.py <test_case_name>
+# The <test_case_name> should be one of the following options:
 # 'concurrency_read_test', 'dirty_write_test', 'dirty_read_test', 
 # 'lost_update_test', 'unrepeatable_read_test', 'unrepeatable_read_test_hard', 
 # 'phantom_read_test_1', 'phantom_read_test_2', 'phantom_read_test_3', 'phantom_read_test_4'
-# Each test case has an associated check method and score as defined in the TESTS dictionary.
 # Replace <test_case_name> with the desired test case name to run that specific test.
 ```
 
@@ -226,8 +224,8 @@ python concurrency_unit_test.py <test_case_name>
 #### 测试点及分数
 
 ```bash
-cd src/test/transaction
-python transaction_test_bonus.py
+# 在项目根目录下执行，需要先编译全部目标
+python3 src/test/run_sql_tests.py commit_index abort_index
 ```
 
 本测试包含两个测试点，分别对事务的提交和回滚进行测试，测试点分数设置如下：
@@ -243,8 +241,8 @@ python transaction_test_bonus.py
 #### 测试点及分数
 
 ```bash
-cd src/test/concurrency
-python concurrency_test_bonus.py
+# 在项目根目录下执行，需要先编译全部目标
+python3 src/test/run_sql_tests.py phantom_read
 ```
 
 本测试中包含四个测试点，每个分数点为5分，如果通过表锁的方式规避幻读数据异常，则最终得分为`(通过测试点数量)*5/2`，如果通过间隙锁的方式规避幻读数据异常，则最终得分为`(通过测试点数量)*5`

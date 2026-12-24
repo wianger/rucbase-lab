@@ -9,17 +9,17 @@
 RUCBase是由中国人民大学数据库教学团队开发，配套教育部“101计划”计算机核心教材《数据库管理系统原理与实现》建设的教学用数据库管理系统，旨在支撑面向本科数据库零基础学生的数据库系统课程实验教学。RUCBase系统框架部分参考和借鉴了CMU15-445课程的[BusTub](https://github.com/cmu-db/bustub) 和Standford CS346课程的[Redbase](https://web.stanford.edu/class/cs346/2015/redbase.html)，目前中国人民大学、哈尔滨工业大学、华中科技大学、西安电子科技大学等高校使用该教学系统进行数据库内核实验。
 
 ## 实验环境：
-- 操作系统：Ubuntu 18.04 及以上(64位)
+- 操作系统：Ubuntu 22.04 及以上(64位)
 - 编译器：GCC
-- 编程语言：C++17
+- 编程语言：C++20
 - 管理工具：cmake
 - 推荐编辑器：VScode
 
 ### 依赖环境库配置：
-- gcc 7.1及以上版本（要求完全支持C++17）
+- gcc 10及以上版本（要求支持C++20）
 - cmake 3.16及以上版本
 - flex
-- bison
+- bison 3.2及以上版本
 - readline
 
 欲查看有关依赖运行库和编译工具的更多信息，以及如何运行的说明，请查阅[Rucbase使用文档](docs/Rucbase使用文档.md)
@@ -38,6 +38,7 @@ RUCBase是由中国人民大学数据库教学团队开发，配套教育部“1
 
 - [Rucbase环境配置文档](docs/Rucbase环境配置文档.md)
 - [Rucbase使用文档](docs/Rucbase使用文档.md)
+- [实验报告](docs/实验报告.md)
 - [Rucbase项目结构](docs/Rucbase项目结构.pdf)
 - [框架图](docs/框架图.pdf)
 

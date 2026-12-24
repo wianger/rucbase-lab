@@ -10,71 +10,158 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include "execution_defs.h"
-#include "execution_manager.h"
-#include "executor_abstract.h"
-#include "index/ix.h"
-#include "system/sm.h"
+#include <algorithm>
+#include <limits>
+
+#include "predicate.h"
 
 class IndexScanExecutor : public AbstractExecutor {
    private:
-    std::string tab_name_;                      // 表名称
-    TabMeta tab_;                               // 表的元数据
-    std::vector<Condition> conds_;              // 扫描条件
-    RmFileHandle *fh_;                          // 表的数据文件句柄
-    std::vector<ColMeta> cols_;                 // 需要读取的字段
-    size_t len_;                                // 选取出来的一条记录的长度
-    std::vector<Condition> fed_conds_;          // 扫描条件，和conds_字段相同
-
-    std::vector<std::string> index_col_names_;  // index scan涉及到的索引包含的字段
-    IndexMeta index_meta_;                      // index scan涉及到的索引元数据
-
-    Rid rid_;
-    std::unique_ptr<RecScan> scan_;
-
-    SmManager *sm_manager_;
+    SmManager* sm_;
+    std::string tab_name_;
+    RmFileHandle* fh_;
+    std::vector<ColMeta> cols_;
+    std::vector<Condition> conds_;
+    Predicate predicate_;
+    IndexMeta index_;  // 使用的索引
+    Context* context_;
+    std::vector<Rid> rids_;             // 索引扫描得到的所有记录，已经加锁
+    size_t pos_ = 0;                    // 当前记录在rids_中的位置
+    std::unique_ptr<RmRecord> record_;  // 当前满足条件的记录
 
    public:
-    IndexScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, std::vector<std::string> index_col_names,
-                    Context *context) {
-        sm_manager_ = sm_manager;
-        context_ = context;
-        tab_name_ = std::move(tab_name);
-        tab_ = sm_manager_->db_.get_table(tab_name_);
-        conds_ = std::move(conds);
-        // index_no_ = index_no;
-        index_col_names_ = index_col_names; 
-        index_meta_ = *(tab_.get_index_meta(index_col_names_));
-        fh_ = sm_manager_->fhs_.at(tab_name_).get();
-        cols_ = tab_.cols;
-        len_ = cols_.back().offset + cols_.back().len;
-        std::map<CompOp, CompOp> swap_op = {
-            {OP_EQ, OP_EQ}, {OP_NE, OP_NE}, {OP_LT, OP_GT}, {OP_GT, OP_LT}, {OP_LE, OP_GE}, {OP_GE, OP_LE},
-        };
+    IndexScanExecutor(SmManager* sm, std::string tab_name, std::vector<Condition> conds, IndexMeta index,
+                      Context* context)
+        : sm_(sm),
+          tab_name_(std::move(tab_name)),
+          fh_(sm->fhs_.at(tab_name_).get()),
+          cols_(sm->db_.get_table(tab_name_).cols),
+          conds_(std::move(conds)),
+          predicate_(cols_, conds_),
+          index_(std::move(index)),
+          context_(context) {}
 
-        for (auto &cond : conds_) {
-            if (cond.lhs_col.tab_name != tab_name_) {
-                // lhs is on other table, now rhs must be on this table
-                assert(!cond.is_rhs_val && cond.rhs_col.tab_name == tab_name_);
-                // swap lhs and rhs
-                std::swap(cond.lhs_col, cond.rhs_col);
-                cond.op = swap_op.at(cond.op);
-            }
-        }
-        fed_conds_ = conds_;
-    }
+    size_t tupleLen() const override { return cols_.back().offset + cols_.back().len; }
+
+    const std::vector<ColMeta>& cols() const override { return cols_; }
+
+    bool is_end() const override { return pos_ >= rids_.size(); }
 
     void beginTuple() override {
-        
+        context_->lock_mgr_->lock_IS_on_table(context_->txn_, fh_->GetFd());
+        // 在一次索引访问中取出所有结果并加锁，之后即使其他事务修改了B+树的结构，扫描也不受影响
+        rids_ = sm_->get_index_handle(tab_name_, index_)->scan_range(make_range(), fh_->GetFd(), context_);
+        pos_ = 0;
+        find_match();
     }
 
     void nextTuple() override {
-        
+        pos_++;
+        find_match();
     }
 
-    std::unique_ptr<RmRecord> Next() override {
-        return nullptr;
+    std::unique_ptr<RmRecord> Next() override { return std::make_unique<RmRecord>(*record_); }
+
+    Rid rid() const override { return rids_[pos_]; }
+
+   private:
+    /* 从pos_开始，移动到第一条满足条件的记录 */
+    void find_match() {
+        for (; !is_end(); pos_++) {
+            record_ = fh_->get_record(rids_[pos_], nullptr);
+            if (predicate_.eval(record_->data)) return;
+        }
     }
 
-    Rid &rid() override { return rid_; }
+    /**
+     * @brief 根据扫描条件计算索引上的扫描范围
+     * 依次处理索引的每个字段：等值条件同时确定上下界，并继续处理下一个字段；遇到第一个没有等值条件的字段时，
+     * 使用该字段上的范围条件确定上下界，其余字段用该类型的最小值或最大值填充，由predicate_完成剩余的过滤
+     */
+    IxScanRange make_range() const {
+        IxScanRange range;
+        range.lower.resize(index_.col_tot_len);
+        range.upper.resize(index_.col_tot_len);
+        range.is_point = true;
+
+        int offset = 0;
+        for (auto& col : index_.cols) {
+            char* lower = range.lower.data() + offset;
+            char* upper = range.upper.data() + offset;
+            offset += col.len;
+            const Condition* eq = nullptr;
+            if (range.is_point) {
+                for (auto& cond : conds_) {
+                    if (is_bound_on(cond, col) && cond.op == OP_EQ) eq = &cond;
+                }
+            }
+            if (eq != nullptr) {
+                memcpy(lower, eq->rhs_val.raw.data(), col.len);
+                memcpy(upper, eq->rhs_val.raw.data(), col.len);
+                continue;
+            }
+            fill_extreme(col, lower, false);
+            fill_extreme(col, upper, true);
+            if (range.is_point) {
+                range.is_point = false;
+                apply_bounds(range, col, lower, upper);
+            }
+        }
+        // 边界不包含时，剩余字段需要取反方向的极值，才能跳过边界值对应的所有索引项
+        if (!range.lower_inclusive) fill_suffix(range.lower, true);
+        if (!range.upper_inclusive) fill_suffix(range.upper, false);
+        return range;
+    }
+
+    bool is_bound_on(const Condition& cond, const ColMeta& col) const {
+        return cond.is_rhs_val && cond.lhs_col.col_name == col.name;
+    }
+
+    /* 用字段上的范围条件收紧上下界，存在多个条件时取最严格的一个 */
+    void apply_bounds(IxScanRange& range, const ColMeta& col, char* lower, char* upper) const {
+        for (auto& cond : conds_) {
+            if (!is_bound_on(cond, col)) continue;
+            const char* value = cond.rhs_val.raw.data();
+            if (cond.op == OP_GT || cond.op == OP_GE) {
+                int cmp = ix_compare(value, lower, col.type, col.len);
+                if (cmp > 0 || (cmp == 0 && cond.op == OP_GT)) {
+                    memcpy(lower, value, col.len);
+                    range.lower_inclusive = cond.op == OP_GE;
+                }
+            } else if (cond.op == OP_LT || cond.op == OP_LE) {
+                int cmp = ix_compare(value, upper, col.type, col.len);
+                if (cmp < 0 || (cmp == 0 && cond.op == OP_LT)) {
+                    memcpy(upper, value, col.len);
+                    range.upper_inclusive = cond.op == OP_LE;
+                }
+            }
+        }
+    }
+
+    /* 将范围条件所在字段之后的所有字段填充为极值 */
+    void fill_suffix(std::vector<char>& key, bool max) const {
+        int offset = 0;
+        bool in_prefix = true;
+        for (auto& col : index_.cols) {
+            if (!in_prefix) {
+                fill_extreme(col, key.data() + offset, max);
+            }
+            in_prefix = in_prefix && std::any_of(conds_.begin(), conds_.end(), [&](const Condition& cond) {
+                            return is_bound_on(cond, col) && cond.op == OP_EQ;
+                        });
+            offset += col.len;
+        }
+    }
+
+    static void fill_extreme(const ColMeta& col, char* dest, bool max) {
+        if (col.type == TYPE_INT) {
+            int v = max ? std::numeric_limits<int>::max() : std::numeric_limits<int>::min();
+            memcpy(dest, &v, sizeof(v));
+        } else if (col.type == TYPE_FLOAT) {
+            float v = max ? std::numeric_limits<float>::infinity() : -std::numeric_limits<float>::infinity();
+            memcpy(dest, &v, sizeof(v));
+        } else {
+            memset(dest, max ? 0xff : 0x00, col.len);
+        }
+    }
 };

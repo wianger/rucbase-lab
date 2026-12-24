@@ -10,65 +10,54 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include "execution_defs.h"
-#include "execution_manager.h"
-#include "executor_abstract.h"
-#include "index/ix.h"
-#include "system/sm.h"
+#include <optional>
+
+#include "predicate.h"
 
 class SeqScanExecutor : public AbstractExecutor {
    private:
-    std::string tab_name_;              // 表的名称
-    std::vector<Condition> conds_;      // scan的条件
-    RmFileHandle *fh_;                  // 表的数据文件句柄
-    std::vector<ColMeta> cols_;         // scan后生成的记录的字段
-    size_t len_;                        // scan后生成的每条记录的长度
-    std::vector<Condition> fed_conds_;  // 同conds_，两个字段相同
-
-    Rid rid_;
-    std::unique_ptr<RecScan> scan_;     // table_iterator
-
-    SmManager *sm_manager_;
+    RmFileHandle* fh_;
+    std::vector<ColMeta> cols_;
+    Predicate predicate_;
+    Context* context_;
+    std::optional<RmScan> scan_;
+    std::unique_ptr<RmRecord> record_;  // 当前满足条件的记录
 
    public:
-    SeqScanExecutor(SmManager *sm_manager, std::string tab_name, std::vector<Condition> conds, Context *context) {
-        sm_manager_ = sm_manager;
-        tab_name_ = std::move(tab_name);
-        conds_ = std::move(conds);
-        TabMeta &tab = sm_manager_->db_.get_table(tab_name_);
-        fh_ = sm_manager_->fhs_.at(tab_name_).get();
-        cols_ = tab.cols;
-        len_ = cols_.back().offset + cols_.back().len;
+    SeqScanExecutor(SmManager* sm, const std::string& tab_name, const std::vector<Condition>& conds, Context* context)
+        : fh_(sm->fhs_.at(tab_name).get()),
+          cols_(sm->db_.get_table(tab_name).cols),
+          predicate_(cols_, conds),
+          context_(context) {}
 
-        context_ = context;
+    size_t tupleLen() const override { return cols_.back().offset + cols_.back().len; }
 
-        fed_conds_ = conds_;
-    }
+    const std::vector<ColMeta>& cols() const override { return cols_; }
 
-    /**
-     * @brief 构建表迭代器scan_,并开始迭代扫描,直到扫描到第一个满足谓词条件的元组停止,并赋值给rid_
-     *
-     */
+    bool is_end() const override { return scan_->is_end(); }
+
     void beginTuple() override {
-        
+        // 全表扫描会读取表中的所有记录，直接申请表级共享锁：既避免了幻读，又不需要逐行加锁
+        context_->lock_mgr_->lock_shared_on_table(context_->txn_, fh_->GetFd());
+        scan_.emplace(fh_);
+        find_match();
     }
 
-    /**
-     * @brief 从当前scan_指向的记录开始迭代扫描,直到扫描到第一个满足谓词条件的元组停止,并赋值给rid_
-     *
-     */
     void nextTuple() override {
-        
+        scan_->next();
+        find_match();
     }
 
-    /**
-     * @brief 返回下一个满足扫描条件的记录
-     *
-     * @return std::unique_ptr<RmRecord>
-     */
-    std::unique_ptr<RmRecord> Next() override {
-        return nullptr;
-    }
+    std::unique_ptr<RmRecord> Next() override { return std::make_unique<RmRecord>(*record_); }
 
-    Rid &rid() override { return rid_; }
+    Rid rid() const override { return scan_->rid(); }
+
+   private:
+    /* 从scan_的当前位置开始，移动到第一条满足条件的记录 */
+    void find_match() {
+        for (; !scan_->is_end(); scan_->next()) {
+            record_ = fh_->get_record(scan_->rid(), nullptr);  // 已经持有表级共享锁
+            if (predicate_.eval(record_->data)) return;
+        }
+    }
 };

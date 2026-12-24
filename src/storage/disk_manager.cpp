@@ -10,14 +10,12 @@ See the Mulan PSL v2 for more details. */
 
 #include "storage/disk_manager.h"
 
-#include <assert.h>    // for assert
-#include <string.h>    // for memset
-#include <sys/stat.h>  // for stat
-#include <unistd.h>    // for lseek
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
-#include "defs.h"
-
-DiskManager::DiskManager() { memset(fd2pageno_, 0, MAX_FD * (sizeof(std::atomic<page_id_t>) / sizeof(char))); }
+#include <cassert>
+#include <filesystem>
 
 /**
  * @description: 将数据写入文件的指定磁盘页面中
@@ -26,12 +24,16 @@ DiskManager::DiskManager() { memset(fd2pageno_, 0, MAX_FD * (sizeof(std::atomic<
  * @param {char} *offset 要写入磁盘的数据
  * @param {int} num_bytes 要写入磁盘的数据大小
  */
-void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int num_bytes) {
-    // Todo:
-    // 1.lseek()定位到文件头，通过(fd,page_no)可以定位指定页面及其在磁盘文件中的偏移量
-    // 2.调用write()函数
-    // 注意write返回值与num_bytes不等时 throw InternalError("DiskManager::write_page Error");
-
+void DiskManager::write_page(int fd, page_id_t page_no, const char* offset, int num_bytes) {
+    // pwrite自带偏移量，不修改共享的文件指针，因此多个线程可以并发读写同一个文件
+    const off_t base = static_cast<off_t>(page_no) * PAGE_SIZE;
+    int done = 0;
+    while (done < num_bytes) {
+        ssize_t n = pwrite(fd, offset + done, num_bytes - done, base + done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) throw InternalError("DiskManager::write_page Error");
+        done += n;
+    }
 }
 
 /**
@@ -41,12 +43,15 @@ void DiskManager::write_page(int fd, page_id_t page_no, const char *offset, int 
  * @param {char} *offset 读取的内容写入到offset中
  * @param {int} num_bytes 读取的数据量大小
  */
-void DiskManager::read_page(int fd, page_id_t page_no, char *offset, int num_bytes) {
-    // Todo:
-    // 1.lseek()定位到文件头，通过(fd,page_no)可以定位指定页面及其在磁盘文件中的偏移量
-    // 2.调用read()函数
-    // 注意read返回值与num_bytes不等时，throw InternalError("DiskManager::read_page Error");
-
+void DiskManager::read_page(int fd, page_id_t page_no, char* offset, int num_bytes) {
+    const off_t base = static_cast<off_t>(page_no) * PAGE_SIZE;
+    int done = 0;
+    while (done < num_bytes) {
+        ssize_t n = pread(fd, offset + done, num_bytes - done, base + done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) throw InternalError("DiskManager::read_page Error");  // n == 0: 超出文件末尾
+        done += n;
+    }
 }
 
 /**
@@ -60,34 +65,32 @@ page_id_t DiskManager::allocate_page(int fd) {
     return fd2pageno_[fd]++;
 }
 
-void DiskManager::deallocate_page(__attribute__((unused)) page_id_t page_id) {}
-
 bool DiskManager::is_dir(const std::string& path) {
     struct stat st;
     return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-void DiskManager::create_dir(const std::string &path) {
-    // Create a subdirectory
-    std::string cmd = "mkdir " + path;
-    if (system(cmd.c_str()) < 0) {  // 创建一个名为path的目录
+void DiskManager::create_dir(const std::string& path) {
+    // 直接使用系统调用而非system("mkdir ...")：避免shell注入，并且能够得到真实的错误码
+    if (mkdir(path.c_str(), 0755) < 0) {
         throw UnixError();
     }
 }
 
-void DiskManager::destroy_dir(const std::string &path) {
-    std::string cmd = "rm -r " + path;
-    if (system(cmd.c_str()) < 0) {
-        throw UnixError();
+void DiskManager::destroy_dir(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+    if (ec) {
+        throw InternalError("DiskManager::destroy_dir Error: " + ec.message());
     }
 }
 
 /**
  * @description: 判断指定路径文件是否存在
- * @return {bool} 若指定路径文件存在则返回true 
+ * @return {bool} 若指定路径文件存在则返回true
  * @param {string} &path 指定路径文件
  */
-bool DiskManager::is_file(const std::string &path) {
+bool DiskManager::is_file(const std::string& path) {
     // 用struct stat获取文件信息
     struct stat st;
     return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
@@ -98,57 +101,71 @@ bool DiskManager::is_file(const std::string &path) {
  * @return {*}
  * @param {string} &path
  */
-void DiskManager::create_file(const std::string &path) {
-    // Todo:
-    // 调用open()函数，使用O_CREAT模式
-    // 注意不能重复创建相同文件
+void DiskManager::create_file(const std::string& path) {
+    // O_EXCL保证"检查是否存在"与"创建"是一个原子操作
+    int fd = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0644);
+    if (fd < 0) {
+        if (errno == EEXIST) throw FileExistsError(path);
+        throw UnixError();
+    }
+    close(fd);
 }
 
 /**
  * @description: 删除指定路径的文件
  * @param {string} &path 文件所在路径
  */
-void DiskManager::destroy_file(const std::string &path) {
-    // Todo:
-    // 调用unlink()函数
-    // 注意不能删除未关闭的文件
-    
+void DiskManager::destroy_file(const std::string& path) {
+    std::scoped_lock lock{latch_};
+    if (path2fd_.count(path)) {
+        throw FileNotClosedError(path);
+    }
+    if (unlink(path.c_str()) < 0) {
+        if (errno == ENOENT) throw FileNotFoundError(path);
+        throw UnixError();
+    }
 }
 
-
 /**
- * @description: 打开指定路径文件 
+ * @description: 打开指定路径文件
  * @return {int} 返回打开的文件的文件句柄
  * @param {string} &path 文件所在路径
  */
-int DiskManager::open_file(const std::string &path) {
-    // Todo:
-    // 调用open()函数，使用O_RDWR模式
-    // 注意不能重复打开相同文件，并且需要更新文件打开列表
-
+int DiskManager::open_file(const std::string& path) {
+    std::scoped_lock lock{latch_};
+    if (path2fd_.count(path)) {
+        throw FileNotClosedError(path);
+    }
+    int fd = open(path.c_str(), O_RDWR);
+    if (fd < 0) {
+        if (errno == ENOENT) throw FileNotFoundError(path);
+        throw UnixError();
+    }
+    if (fd >= MAX_FD) {  // fd2pageno_的容量有限
+        close(fd);
+        throw InternalError("DiskManager::open_file Error: too many open files");
+    }
+    path2fd_[path] = fd;
+    fd2path_[fd] = path;
+    return fd;
 }
 
 /**
- * @description:用于关闭指定路径文件 
+ * @description:用于关闭指定路径文件
  * @param {int} fd 打开的文件的文件句柄
  */
 void DiskManager::close_file(int fd) {
-    // Todo:
-    // 调用close()函数
-    // 注意不能关闭未打开的文件，并且需要更新文件打开列表
-
-}
-
-
-/**
- * @description: 获得文件的大小
- * @return {int} 文件的大小
- * @param {string} &file_name 文件名
- */
-int DiskManager::get_file_size(const std::string &file_name) {
-    struct stat stat_buf;
-    int rc = stat(file_name.c_str(), &stat_buf);
-    return rc == 0 ? stat_buf.st_size : -1;
+    std::scoped_lock lock{latch_};
+    auto it = fd2path_.find(fd);
+    if (it == fd2path_.end()) {
+        throw FileNotOpenError(fd);
+    }
+    path2fd_.erase(it->second);
+    fd2path_.erase(it);
+    fd2pageno_[fd] = 0;  // fd会被操作系统复用，不能把页面计数遗留给下一个文件
+    if (close(fd) < 0) {
+        throw UnixError();
+    }
 }
 
 /**
@@ -157,65 +174,10 @@ int DiskManager::get_file_size(const std::string &file_name) {
  * @param {int} fd 文件句柄
  */
 std::string DiskManager::get_file_name(int fd) {
-    if (!fd2path_.count(fd)) {
+    std::scoped_lock lock{latch_};
+    auto it = fd2path_.find(fd);
+    if (it == fd2path_.end()) {
         throw FileNotOpenError(fd);
     }
-    return fd2path_[fd];
-}
-
-/**
- * @description:  获得文件名对应的文件句柄
- * @return {int} 文件句柄
- * @param {string} &file_name 文件名
- */
-int DiskManager::get_file_fd(const std::string &file_name) {
-    if (!path2fd_.count(file_name)) {
-        return open_file(file_name);
-    }
-    return path2fd_[file_name];
-}
-
-
-/**
- * @description:  读取日志文件内容
- * @return {int} 返回读取的数据量，若为-1说明读取数据的起始位置超过了文件大小
- * @param {char} *log_data 读取内容到log_data中
- * @param {int} size 读取的数据量大小
- * @param {int} offset 读取的内容在文件中的位置
- */
-int DiskManager::read_log(char *log_data, int size, int offset) {
-    // read log file from the previous end
-    if (log_fd_ == -1) {
-        log_fd_ = open_file(LOG_FILE_NAME);
-    }
-    int file_size = get_file_size(LOG_FILE_NAME);
-    if (offset > file_size) {
-        return -1;
-    }
-
-    size = std::min(size, file_size - offset);
-    if(size == 0) return 0;
-    lseek(log_fd_, offset, SEEK_SET);
-    ssize_t bytes_read = read(log_fd_, log_data, size);
-    assert(bytes_read == size);
-    return bytes_read;
-}
-
-
-/**
- * @description: 写日志内容
- * @param {char} *log_data 要写入的日志内容
- * @param {int} size 要写入的内容大小
- */
-void DiskManager::write_log(char *log_data, int size) {
-    if (log_fd_ == -1) {
-        log_fd_ = open_file(LOG_FILE_NAME);
-    }
-
-    // write from the file_end
-    lseek(log_fd_, 0, SEEK_END);
-    ssize_t bytes_write = write(log_fd_, log_data, size);
-    if (bytes_write != size) {
-        throw UnixError();
-    }
+    return it->second;
 }

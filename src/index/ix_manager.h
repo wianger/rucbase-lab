@@ -13,155 +13,82 @@ See the Mulan PSL v2 for more details. */
 #include <memory>
 #include <string>
 
-#include "system/sm_meta.h"
-#include "ix_defs.h"
 #include "ix_index_handle.h"
+#include "system/sm_meta.h"
 
+/* 索引管理器，用于管理索引文件，进行文件的创建、打开、删除、关闭 */
 class IxManager {
    private:
-    DiskManager *disk_manager_;
-    BufferPoolManager *buffer_pool_manager_;
+    DiskManager* disk_manager_;
+    BufferPoolManager* buffer_pool_manager_;
 
    public:
-    IxManager(DiskManager *disk_manager, BufferPoolManager *buffer_pool_manager)
+    IxManager(DiskManager* disk_manager, BufferPoolManager* buffer_pool_manager)
         : disk_manager_(disk_manager), buffer_pool_manager_(buffer_pool_manager) {}
 
-    std::string get_index_name(const std::string &filename, const std::vector<std::string>& index_cols) {
-        std::string index_name = filename;
-        for(size_t i = 0; i < index_cols.size(); ++i) 
-            index_name += "_" + index_cols[i];
-        index_name += ".idx";
-
-        return index_name;
+    /* 标识符中不会出现'.'，因此不同的索引不会重名 */
+    static std::string get_index_name(const std::string& tab_name, const std::vector<std::string>& col_names) {
+        std::string index_name = tab_name;
+        for (auto& col_name : col_names) {
+            index_name += "." + col_name;
+        }
+        return index_name + ".idx";
     }
 
-    std::string get_index_name(const std::string &filename, const std::vector<ColMeta>& index_cols) {
-        std::string index_name = filename;
-        for(size_t i = 0; i < index_cols.size(); ++i) 
-            index_name += "_" + index_cols[i].name;
-        index_name += ".idx";
-
-        return index_name;
+    bool exists(const std::string& tab_name, const std::vector<std::string>& col_names) {
+        return disk_manager_->is_file(get_index_name(tab_name, col_names));
     }
 
-    bool exists(const std::string &filename, const std::vector<ColMeta>& index_cols) {
-        auto ix_name = get_index_name(filename, index_cols);
-        return disk_manager_->is_file(ix_name);
-    }
+    void create_index(const std::string& tab_name, const IndexMeta& index) {
+        IxFileHdr fhdr{};
+        for (auto& col : index.cols) {
+            fhdr.col_types_.push_back(col.type);
+            fhdr.col_lens_.push_back(col.len);
+        }
+        fhdr.first_free_page_no_ = IX_NO_PAGE;
+        fhdr.num_pages_ = IX_INIT_NUM_PAGES;
+        fhdr.root_page_ = fhdr.first_leaf_ = fhdr.last_leaf_ = IX_INIT_ROOT_PAGE;
+        fhdr.col_num_ = static_cast<int>(index.cols.size());
+        fhdr.col_tot_len_ = index.col_tot_len;  // 不超过记录的最大长度，因此每个结点至少能容纳若干个键
+        // 每个结点实际多留了一个空位，使得插入之后再分裂：|page_hdr| + (|key| + |rid|) * (order + 1) <= PAGE_SIZE
+        // 键数组的长度向上取整到Rid的对齐边界，因此需要预留alignof(Rid) - 1个字节
+        fhdr.btree_order_ =
+            static_cast<int>((PAGE_SIZE - sizeof(IxPageHdr) - (alignof(Rid) - 1)) / (fhdr.col_tot_len_ + sizeof(Rid))) -
+            1;
+        fhdr.keys_size_ = (fhdr.btree_order_ + 1) * fhdr.col_tot_len_;
+        fhdr.keys_size_ = (fhdr.keys_size_ + alignof(Rid) - 1) / alignof(Rid) * alignof(Rid);
 
-    bool exists(const std::string &filename, const std::vector<std::string>& index_cols) {
-        auto ix_name = get_index_name(filename, index_cols);
-        return disk_manager_->is_file(ix_name);
-    }
-
-    void create_index(const std::string &filename, const std::vector<ColMeta>& index_cols) {
-        std::string ix_name = get_index_name(filename, index_cols);
-        // Create index file
+        const std::vector<char> hdr_data = fhdr.serialize();  // 文件名长度的限制保证了字段个数不会使其超过一个页面
+        const std::string ix_name = get_index_name(tab_name, index.col_names());
         disk_manager_->create_file(ix_name);
-        // Open index file
         int fd = disk_manager_->open_file(ix_name);
-
-        // Create file header and write to file
-        // Theoretically we have: |page_hdr| + (|attr| + |rid|) * n <= PAGE_SIZE
-        // but we reserve one slot for convenient inserting and deleting, i.e.
-        // |page_hdr| + (|attr| + |rid|) * (n + 1) <= PAGE_SIZE
-        int col_tot_len = 0;
-        int col_num = index_cols.size();
-        for(auto& col: index_cols) {
-            col_tot_len += col.len;
+        disk_manager_->write_page(fd, IX_FILE_HDR_PAGE, hdr_data.data(), static_cast<int>(hdr_data.size()));
+        // 叶子链表的哨兵和空的根结点，两者互相指向对方
+        for (auto [page_no, neighbor] :
+             {std::pair{IX_LEAF_HEADER_PAGE, IX_INIT_ROOT_PAGE}, std::pair{IX_INIT_ROOT_PAGE, IX_LEAF_HEADER_PAGE}}) {
+            char page_buf[PAGE_SIZE] = {};
+            const IxPageHdr page_hdr{IX_NO_PAGE, IX_NO_PAGE, 0, true, neighbor, neighbor};
+            memcpy(page_buf, &page_hdr, sizeof(page_hdr));
+            disk_manager_->write_page(fd, page_no, page_buf, PAGE_SIZE);
         }
-        if (col_tot_len > IX_MAX_COL_LEN) {
-            throw InvalidColLengthError(col_tot_len);
-        }
-        // 根据 |page_hdr| + (|attr| + |rid|) * (n + 1) <= PAGE_SIZE 求得n的最大值btree_order
-        // 即 n <= btree_order，那么btree_order就是每个结点最多可插入的键值对数量（实际还多留了一个空位，但其不可插入）
-        int btree_order = static_cast<int>((PAGE_SIZE - sizeof(IxPageHdr)) / (col_tot_len + sizeof(Rid)) - 1);
-        assert(btree_order > 2);
-
-        // Create file header and write to file
-        IxFileHdr* fhdr = new IxFileHdr(IX_NO_PAGE, IX_INIT_NUM_PAGES, IX_INIT_ROOT_PAGE,
-                                col_num, col_tot_len, btree_order, (btree_order + 1) * col_tot_len,
-                                IX_INIT_ROOT_PAGE, IX_INIT_ROOT_PAGE);
-        for(int i = 0; i < col_num; ++i) {
-            fhdr->col_types_.push_back(index_cols[i].type);
-            fhdr->col_lens_.push_back(index_cols[i].len);
-        }
-        fhdr->update_tot_len();
-        
-        char* data = new char[fhdr->tot_len_];
-        fhdr->serialize(data);
-
-        disk_manager_->write_page(fd, IX_FILE_HDR_PAGE, data, fhdr->tot_len_);
-
-        char page_buf[PAGE_SIZE];  // 在内存中初始化page_buf中的内容，然后将其写入磁盘
-        memset(page_buf, 0, PAGE_SIZE);
-        // 注意leaf header页号为1，也标记为叶子结点，其前一个/后一个叶子均指向root node
-        // Create leaf list header page and write to file
-        {
-            memset(page_buf, 0, PAGE_SIZE);
-            auto phdr = reinterpret_cast<IxPageHdr *>(page_buf);
-            *phdr = {
-                .next_free_page_no = IX_NO_PAGE,
-                .parent = IX_NO_PAGE,
-                .num_key = 0,
-                .is_leaf = true,
-                .prev_leaf = IX_INIT_ROOT_PAGE,
-                .next_leaf = IX_INIT_ROOT_PAGE,
-            };
-            disk_manager_->write_page(fd, IX_LEAF_HEADER_PAGE, page_buf, PAGE_SIZE);
-        }
-        // 注意root node页号为2，也标记为叶子结点，其前一个/后一个叶子均指向leaf header
-        // Create root node and write to file
-        {
-            memset(page_buf, 0, PAGE_SIZE);
-            auto phdr = reinterpret_cast<IxPageHdr *>(page_buf);
-            *phdr = {
-                .next_free_page_no = IX_NO_PAGE,
-                .parent = IX_NO_PAGE,
-                .num_key = 0,
-                .is_leaf = true,
-                .prev_leaf = IX_LEAF_HEADER_PAGE,
-                .next_leaf = IX_LEAF_HEADER_PAGE,
-            };
-            // Must write PAGE_SIZE here in case of future fetch_node()
-            disk_manager_->write_page(fd, IX_INIT_ROOT_PAGE, page_buf, PAGE_SIZE);
-        }
-
-        disk_manager_->set_fd2pageno(fd, IX_INIT_NUM_PAGES - 1);  // DEBUG
-
-        // Close index file
         disk_manager_->close_file(fd);
     }
 
-    void destroy_index(const std::string &filename, const std::vector<ColMeta>& index_cols) {
-        std::string ix_name = get_index_name(filename, index_cols);
-        disk_manager_->destroy_file(ix_name);
+    void destroy_index(const std::string& tab_name, const std::vector<std::string>& col_names) {
+        disk_manager_->destroy_file(get_index_name(tab_name, col_names));
     }
 
-    void destroy_index(const std::string &filename, const std::vector<std::string>& index_cols) {
-        std::string ix_name = get_index_name(filename, index_cols);
-        disk_manager_->destroy_file(ix_name);
-    }
-
-    // 注意这里打开文件，创建并返回了index file handle的指针
-    std::unique_ptr<IxIndexHandle> open_index(const std::string &filename, const std::vector<ColMeta>& index_cols) {
-        std::string ix_name = get_index_name(filename, index_cols);
-        int fd = disk_manager_->open_file(ix_name);
+    std::unique_ptr<IxIndexHandle> open_index(const std::string& tab_name, const std::vector<std::string>& col_names) {
+        int fd = disk_manager_->open_file(get_index_name(tab_name, col_names));
         return std::make_unique<IxIndexHandle>(disk_manager_, buffer_pool_manager_, fd);
     }
 
-    std::unique_ptr<IxIndexHandle> open_index(const std::string &filename, const std::vector<std::string>& index_cols) {
-        std::string ix_name = get_index_name(filename, index_cols);
-        int fd = disk_manager_->open_file(ix_name);
-        return std::make_unique<IxIndexHandle>(disk_manager_, buffer_pool_manager_, fd);
-    }
-
-    void close_index(const IxIndexHandle *ih) {
-        char* data = new char[ih->file_hdr_->tot_len_];
-        ih->file_hdr_->serialize(data);
-        disk_manager_->write_page(ih->fd_, IX_FILE_HDR_PAGE, data, ih->file_hdr_->tot_len_);
+    void close_index(const IxIndexHandle* ih) {
+        const std::vector<char> data = ih->file_hdr_->serialize();
+        disk_manager_->write_page(ih->fd_, IX_FILE_HDR_PAGE, data.data(), static_cast<int>(data.size()));
         // 缓冲区的所有页刷到磁盘，注意这句话必须写在close_file前面
         buffer_pool_manager_->flush_all_pages(ih->fd_);
+        buffer_pool_manager_->drop_all_pages(ih->fd_);
         disk_manager_->close_file(ih->fd_);
     }
 };

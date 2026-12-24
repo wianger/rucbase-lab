@@ -10,7 +10,6 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include <cinttypes>
 #include <cstring>
 
 static constexpr int BITMAP_WIDTH = 8;
@@ -19,16 +18,16 @@ static constexpr unsigned BITMAP_HIGHEST_BIT = 0x80u;  // 128 (2^7)
 class Bitmap {
    public:
     // 从地址bm开始的size个字节全部置0
-    static void init(char *bm, int size) { memset(bm, 0, size); }
+    static void init(char* bm, int size) { memset(bm, 0, size); }
 
     // pos位 置1
-    static void set(char *bm, int pos) { bm[get_bucket(pos)] |= get_bit(pos); }
+    static void set(char* bm, int pos) { bm[get_bucket(pos)] |= get_bit(pos); }
 
     // pos位 置0
-    static void reset(char *bm, int pos) { bm[get_bucket(pos)] &= static_cast<char>(~get_bit(pos)); }
+    static void reset(char* bm, int pos) { bm[get_bucket(pos)] &= static_cast<char>(~get_bit(pos)); }
 
     // 如果pos位是1，则返回true
-    static bool is_set(const char *bm, int pos) { return (bm[get_bucket(pos)] & get_bit(pos)) != 0; }
+    static bool is_set(const char* bm, int pos) { return (bm[get_bucket(pos)] & get_bit(pos)) != 0; }
 
     /**
      * @brief 找下一个为0 or 1的位
@@ -38,21 +37,23 @@ class Bitmap {
      * @param curr 要找的从起始地址开始的偏移为[curr+1,max_n)
      * @return 找到了就返回偏移位置，没找到就返回max_n
      */
-    static int next_bit(bool bit, const char *bm, int max_n, int curr) {
-        for (int i = curr + 1; i < max_n; i++) {
+    static int next_bit(bool bit, const char* bm, int max_n, int curr) {
+        const unsigned char skip = bit ? 0x00 : 0xff;  // 整个字节都不含目标位时的取值
+        for (int i = curr + 1; i < max_n;) {
+            if (i % BITMAP_WIDTH == 0 && static_cast<unsigned char>(bm[get_bucket(i)]) == skip) {
+                i += BITMAP_WIDTH;
+                continue;
+            }
             if (is_set(bm, i) == bit) {
                 return i;
             }
+            i++;
         }
         return max_n;
     }
 
     // 找第一个为0 or 1的位
-    static int first_bit(bool bit, const char *bm, int max_n) { return next_bit(bit, bm, max_n, -1); }
-
-    // for example:
-    // rid_.slot_no = Bitmap::next_bit(true, page_handle.bitmap, file_handle_->file_hdr_.num_records_per_page,
-    // rid_.slot_no); int slot_no = Bitmap::first_bit(false, page_handle.bitmap, file_hdr_.num_records_per_page);
+    static int first_bit(bool bit, const char* bm, int max_n) { return next_bit(bit, bm, max_n, -1); }
 
    private:
     static int get_bucket(int pos) { return pos / BITMAP_WIDTH; }

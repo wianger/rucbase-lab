@@ -10,29 +10,21 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include "transaction/transaction.h"
+#include <string>
+
 #include "transaction/concurrency/lock_manager.h"
-#include "recovery/log_manager.h"
+#include "transaction/transaction.h"
 
-// class TransactionManager;
+class TransactionManager;
 
-// used for data_send
-static int const_offset = -1;
+/* 执行一条语句所需的上下文 */
+struct Context {
+    /* 后两个参数没有使用，官方单元测试会传入结果缓冲区 */
+    Context(LockManager* lock_mgr, TransactionManager* txn_mgr, Transaction* txn, char* = nullptr, int* = nullptr)
+        : lock_mgr_(lock_mgr), txn_mgr_(txn_mgr), txn_(txn) {}
 
-class Context {
-public:
-    Context (LockManager *lock_mgr, LogManager *log_mgr, 
-            Transaction *txn, char *data_send = nullptr, int *offset = &const_offset)
-        : lock_mgr_(lock_mgr), log_mgr_(log_mgr), txn_(txn),
-          data_send_(data_send), offset_(offset) {
-            ellipsis_ = false;
-          }
-
-    // TransactionManager *txn_mgr_;
-    LockManager *lock_mgr_;
-    LogManager *log_mgr_;
-    Transaction *txn_;
-    char *data_send_;
-    int *offset_;
-    bool ellipsis_;
+    LockManager* lock_mgr_;
+    TransactionManager* txn_mgr_;
+    Transaction* txn_;
+    std::string result_;  // 返回给客户端的结果
 };

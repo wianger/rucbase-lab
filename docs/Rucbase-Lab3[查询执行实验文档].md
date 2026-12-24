@@ -65,12 +65,12 @@ Rucbase查询执行模块采用的是火山模型(Volcano Model),你可以通过
 
 ### 测试点及分数
 
-在完成本任务后，你需要使用src/test文件夹下的query_unit_test.py单元测试文件来进行basic_query_test1.sql的测试
+在完成本任务后，你需要使用src/test文件夹下的run_sql_tests.py来进行basic_query_test1.sql的测试
 
 ```bash
-cd src/test/query
-python query_unit_test.py basic_query_test1.sql # 25分
-python query_unit_test.py basic_query_test{i}.sql  # replace {i} with the desired test file index
+# 在项目根目录下执行，需要先编译全部目标
+python3 src/test/run_sql_tests.py basic_query_test1 # 25分
+python3 src/test/run_sql_tests.py basic_query_test{i}  # replace {i} with the desired test file index
 ```
 
 
@@ -140,8 +140,8 @@ std::unique_ptr<RmRecord> Next() override{}
 在完成本实验所有任务后，你需要通过src/test文件夹下的basic_query_test1～basic_query_test5.sql测试。
 
 ```bash
-cd src/test/query
-python query_test_basic.py  # 100分
+# 在项目根目录下执行，需要先编译全部目标
+python3 src/test/run_sql_tests.py basic_query  # 100分
 ```
 
 

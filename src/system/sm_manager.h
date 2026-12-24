@@ -10,59 +10,40 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
-#include "index/ix.h"
-#include "record/rm_file_handle.h"
-#include "sm_defs.h"
-#include "sm_meta.h"
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
 #include "common/context.h"
-
-class Context;
-
-struct ColDef {
-    std::string name;  // Column name
-    ColType type;      // Type of column
-    int len;           // Length of column
-};
+#include "index/ix.h"
+#include "parser/ast.h"
+#include "record/rm.h"
+#include "sm_meta.h"
 
 /* 系统管理器，负责元数据管理和DDL语句的执行 */
 class SmManager {
    public:
-    DbMeta db_;             // 当前打开的数据库的元数据
-    std::unordered_map<std::string, std::unique_ptr<RmFileHandle>> fhs_;    // file name -> record file handle, 当前数据库中每张表的数据文件
-    std::unordered_map<std::string, std::unique_ptr<IxIndexHandle>> ihs_;   // file name -> index file handle, 当前数据库中每个索引的文件
+    DbMeta db_;                                                           // 当前打开的数据库的元数据
+    std::unordered_map<std::string, std::unique_ptr<RmFileHandle>> fhs_;  // 表名 -> 数据文件的句柄
+
    private:
     DiskManager* disk_manager_;
-    BufferPoolManager* buffer_pool_manager_;
     RmManager* rm_manager_;
     IxManager* ix_manager_;
+    std::unordered_map<std::string, std::unique_ptr<IxIndexHandle>> ihs_;  // 索引文件名 -> 索引文件的句柄
+    std::mutex ihs_latch_;  // 保护ihs_，索引文件可能在多个线程执行语句时被首次打开
 
    public:
-    SmManager(DiskManager* disk_manager, BufferPoolManager* buffer_pool_manager, RmManager* rm_manager,
-              IxManager* ix_manager)
-        : disk_manager_(disk_manager),
-          buffer_pool_manager_(buffer_pool_manager),
-          rm_manager_(rm_manager),
-          ix_manager_(ix_manager) {}
-
-    ~SmManager() {}
-
-    BufferPoolManager* get_bpm() { return buffer_pool_manager_; }
-
-    RmManager* get_rm_manager() { return rm_manager_; }  
-
-    IxManager* get_ix_manager() { return ix_manager_; }  
-
-    bool is_dir(const std::string& db_name);
+    SmManager(DiskManager* disk_manager, BufferPoolManager*, RmManager* rm_manager, IxManager* ix_manager)
+        : disk_manager_(disk_manager), rm_manager_(rm_manager), ix_manager_(ix_manager) {}
 
     void create_db(const std::string& db_name);
-
-    void drop_db(const std::string& db_name);
 
     void open_db(const std::string& db_name);
 
     void close_db();
-
-    void flush_meta();
 
     void show_tables(Context* context);
 
@@ -75,6 +56,28 @@ class SmManager {
     void create_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context);
 
     void drop_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context);
-    
-    void drop_index(const std::string& tab_name, const std::vector<ColMeta>& col_names, Context* context);
+
+    // 索引访问与维护
+    IxIndexHandle* get_index_handle(const std::string& tab_name, const IndexMeta& index);
+
+    void insert_index_entries(const std::string& tab_name, const char* record, const Rid& rid, Context* context,
+                              const char* old_record = nullptr);
+
+    void delete_index_entries(const std::string& tab_name, const char* record, const Rid& rid, Context* context,
+                              const char* new_record = nullptr);
+
+    void undo_index_insert(const std::string& tab_name, const char* record, const Rid& rid, Context* context,
+                           const char* old_record = nullptr);
+
+    void undo_index_delete(const std::string& tab_name, const char* record, const Rid& rid, Context* context);
+
+   private:
+    void flush_meta();
+
+    void remove_stale_file(const std::string& file_name);
+
+    void close_index_handle(const std::string& tab_name, const IndexMeta& index);
+
+    template <typename F>
+    void for_each_changed_index(const std::string& tab_name, const char* record, const char* other_record, F f);
 };

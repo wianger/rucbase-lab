@@ -1,159 +1,94 @@
 #include <netdb.h>
-#include <netinet/in.h>
 #include <readline/history.h>
 #include <readline/readline.h>
 #include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <sys/un.h>
-#include <termios.h>
 #include <unistd.h>
 
-#include <cassert>
-#include <iostream>
-#include <memory>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
-#define MAX_MEM_BUFFER_SIZE 8192
-#define PORT_DEFAULT 8765
-
-bool is_exit_command(std::string &cmd) { return cmd == "exit" || cmd == "exit;" || cmd == "bye" || cmd == "bye;"; }
-
-int init_unix_sock(const char *unix_sock_path) {
-    int sockfd = socket(PF_UNIX, SOCK_STREAM, 0);
-    if (sockfd < 0) {
-        fprintf(stderr, "failed to create unix socket. %s", strerror(errno));
+/* 连接服务端，失败时返回-1 */
+int connect_server(const char* host, const char* port) {
+    addrinfo hints{}, *addresses = nullptr;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (int err = getaddrinfo(host, port, &hints, &addresses); err != 0) {
+        fprintf(stderr, "Invalid address %s:%s: %s\n", host, port, gai_strerror(err));
         return -1;
     }
-
-    struct sockaddr_un sockaddr;
-    memset(&sockaddr, 0, sizeof(sockaddr));
-    sockaddr.sun_family = PF_UNIX;
-    snprintf(sockaddr.sun_path, sizeof(sockaddr.sun_path), "%s", unix_sock_path);
-
-    if (connect(sockfd, (struct sockaddr *)&sockaddr, sizeof(sockaddr)) < 0) {
-        fprintf(stderr, "failed to connect to server. unix socket path '%s'. error %s", sockaddr.sun_path,
-                strerror(errno));
-        close(sockfd);
-        return -1;
+    int fd = socket(addresses->ai_family, addresses->ai_socktype, addresses->ai_protocol);
+    if (fd >= 0 && connect(fd, addresses->ai_addr, addresses->ai_addrlen) < 0) {
+        close(fd);
+        fd = -1;
     }
-    return sockfd;
+    if (fd < 0) {
+        fprintf(stderr, "Failed to connect to %s:%s: %s\n", host, port, strerror(errno));
+    }
+    freeaddrinfo(addresses);
+    return fd;
 }
 
-int init_tcp_sock(const char *server_host, int server_port) {
-    struct hostent *host;
-    struct sockaddr_in serv_addr;
-
-    if ((host = gethostbyname(server_host)) == NULL) {
-        fprintf(stderr, "gethostbyname failed. errmsg=%d:%s\n", errno, strerror(errno));
-        return -1;
+/* 发送一条以'\0'结尾的请求，并打印以'\0'结尾的响应。TCP可能把一条响应拆分为多个片段，因此需要循环读取 */
+bool execute(int fd, const std::string& sql) {
+    if (send(fd, sql.c_str(), sql.size() + 1, MSG_NOSIGNAL) < 0) {
+        fprintf(stderr, "Connection was broken: %s\n", strerror(errno));
+        return false;
     }
-
-    int sockfd;
-    if ((sockfd = socket(AF_INET, SOCK_STREAM, 0)) == -1) {
-        fprintf(stderr, "create socket error. errmsg=%d:%s\n", errno, strerror(errno));
-        return -1;
+    char buf[8192];
+    while (true) {
+        ssize_t len = recv(fd, buf, sizeof(buf), 0);
+        if (len < 0 && errno == EINTR) continue;
+        if (len <= 0) {
+            fprintf(stderr, "Connection was broken: %s\n", len == 0 ? "closed by the server" : strerror(errno));
+            return false;
+        }
+        const bool finished = buf[len - 1] == '\0';
+        fwrite(buf, 1, finished ? len - 1 : len, stdout);
+        if (finished) return true;
     }
-
-    serv_addr.sin_family = AF_INET;
-    serv_addr.sin_port = htons(server_port);
-    serv_addr.sin_addr = *((struct in_addr *)host->h_addr);
-    bzero(&(serv_addr.sin_zero), 8);
-
-    if (connect(sockfd, (struct sockaddr *)&serv_addr, sizeof(struct sockaddr)) == -1) {
-        fprintf(stderr, "Failed to connect. errmsg=%d:%s\n", errno, strerror(errno));
-        close(sockfd);
-        return -1;
-    }
-    return sockfd;
 }
 
-int main(int argc, char *argv[]) {
-    int ret = 0;  // set_terminal_noncanonical();
-                  //    if (ret < 0) {
-                  //        printf("Warning: failed to set terminal non canonical. Long command may be "
-                  //               "handled incorrect\n");
-                  //    }
-
-    const char *unix_socket_path = nullptr;
-    const char *server_host = "127.0.0.1";  // 127.0.0.1 192.168.31.25
-    int server_port = PORT_DEFAULT;
-    int opt;
-
-    while ((opt = getopt(argc, argv, "s:h:p:")) > 0) {
-        switch (opt) {
-            case 's':
-                unix_socket_path = optarg;
-                break;
-            case 'p':
-                char *ptr;
-                server_port = (int)strtol(optarg, &ptr, 10);
-                break;
-            case 'h':
-                server_host = optarg;
-                break;
-            default:
-                break;
+int main(int argc, char* argv[]) {
+    const char *host = "127.0.0.1", *port = "8765";
+    for (int opt; (opt = getopt(argc, argv, "h:p:")) != -1;) {
+        if (opt == 'h') {
+            host = optarg;
+        } else if (opt == 'p') {
+            port = optarg;
+        } else {
+            fprintf(stderr, "Usage: %s [-h host] [-p port]\n", argv[0]);
+            return 1;
         }
     }
-
-    // const char *prompt_str = "RucBase > ";
-
-    int sockfd, send_bytes;
-    // char send[MAXLINE];
-
-    if (unix_socket_path != nullptr) {
-        sockfd = init_unix_sock(unix_socket_path);
-    } else {
-        sockfd = init_tcp_sock(server_host, server_port);
-    }
-    if (sockfd < 0) {
+    int fd = connect_server(host, port);
+    if (fd < 0) {
         return 1;
     }
-
-    char recv_buf[MAX_MEM_BUFFER_SIZE];
-
-    while (1) {
-        char *line_read = readline("Rucbase> ");
-        if (line_read == nullptr) {
-            // EOF encountered
-            break;
+    std::string command;  // 语句可以跨越多行，以分号结束
+    while (char* line = readline(command.empty() ? "Rucbase> " : "      -> ")) {
+        command += line;
+        free(line);
+        const size_t last = command.find_last_not_of(" \t\n");
+        if (last == std::string::npos) {
+            command.clear();
+            continue;
         }
-        std::string command = line_read;
-        free(line_read);
-
-        if (!command.empty()) {
-            add_history(command.c_str());
-            if (is_exit_command(command)) {
-                printf("The client will be closed.\n");
-                break;
-            }
-
-            if ((send_bytes = write(sockfd, command.c_str(), command.length() + 1)) == -1) {
-                // fprintf(stderr, "send error: %d:%s \n", errno, strerror(errno));
-                std::cerr << "send error: " << errno << ":" << strerror(errno) << " \n" << std::endl;
-                exit(1);
-            }
-            int len = recv(sockfd, recv_buf, MAX_MEM_BUFFER_SIZE, 0);
-            if (len < 0) {
-                fprintf(stderr, "Connection was broken: %s\n", strerror(errno));
-                break;
-            } else if (len == 0) {
-                printf("Connection has been closed\n");
-                break;
-            } else {
-                for (int i = 0; i <= len; i++) {
-                    if (recv_buf[i] == '\0') {
-                        break;
-                    } else {
-                        printf("%c", recv_buf[i]);
-                    }
-                }
-                memset(recv_buf, 0, MAX_MEM_BUFFER_SIZE);
-            }
+        if (command == "exit" || command == "exit;") break;
+        if (command[last] != ';') {
+            command += '\n';
+            continue;
         }
+        add_history(command.c_str());
+        if (!execute(fd, command)) {
+            close(fd);
+            return 1;
+        }
+        command.clear();
     }
-    close(sockfd);
+    close(fd);
     printf("Bye.\n");
     return 0;
 }
