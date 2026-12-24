@@ -56,6 +56,19 @@ class DiskManager {
      */
     void set_fd2pageno(int fd, int start_page_no) { fd2pageno_[fd] = start_page_no; }
 
+    /* 检查文件中是否包含num_pages个页面，被截断时抛出异常 */
+    void check_file_size(int fd, int num_pages);
+
+    /**
+     * 当前目录中存在该文件，表示数据页已经被部分写回，但数据库还没有正常关闭，因此各个文件的内容可能互相矛盾。
+     * 没有故障恢复，所以只能在下次打开时发现并拒绝
+     */
+    static constexpr const char* UNCLEAN_MARKER = "UNCLEAN";
+
+    void mark_unclean();
+
+    void clear_unclean();
+
     static constexpr int MAX_FD = 8192;
 
    private:
@@ -63,6 +76,8 @@ class DiskManager {
     // 文件打开列表，用于记录文件是否被打开
     std::unordered_map<std::string, int> path2fd_;  //<Page文件磁盘路径,Page fd>哈希表
     std::unordered_map<int, std::string> fd2path_;  //<Page fd,Page文件磁盘路径>哈希表
+
+    std::atomic<bool> unclean_{false};  // 是否已经创建UNCLEAN_MARKER
 
     std::atomic<page_id_t> fd2pageno_[MAX_FD]{};  // 文件中已经分配的页面个数，初始值为0
 };

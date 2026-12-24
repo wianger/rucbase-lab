@@ -10,6 +10,7 @@ See the Mulan PSL v2 for more details. */
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -34,6 +35,7 @@ class SmManager {
     IxManager* ix_manager_;
     std::unordered_map<std::string, std::unique_ptr<IxIndexHandle>> ihs_;  // 索引文件名 -> 索引文件的句柄
     std::mutex ihs_latch_;  // 保护ihs_，索引文件可能在多个线程执行语句时被首次打开
+    std::atomic<bool> incomplete_rollback_{false};
 
    public:
     SmManager(DiskManager* disk_manager, BufferPoolManager*, RmManager* rm_manager, IxManager* ix_manager)
@@ -44,6 +46,9 @@ class SmManager {
     void open_db(const std::string& db_name);
 
     void close_db();
+
+    /* 事务没有完整地回滚，数据已经不一致：关闭时不再视为正常关闭 */
+    void report_incomplete_rollback();
 
     void show_tables(Context* context);
 

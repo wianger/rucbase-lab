@@ -58,6 +58,7 @@ void BufferPoolManager::update_page(Page* page, PageId new_page_id, frame_id_t n
  * @param {Page*} page 需要写回的页面
  */
 void BufferPoolManager::write_back(Page* page) {
+    disk_manager_->mark_unclean();
     disk_manager_->write_page(page->id_.fd, page->id_.page_no, page->data_, PAGE_SIZE);
     page->is_dirty_ = false;
 }

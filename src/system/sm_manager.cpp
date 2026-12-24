@@ -18,6 +18,7 @@ See the Mulan PSL v2 for more details. */
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <set>
 
 #include "record_printer.h"
@@ -59,14 +60,20 @@ void SmManager::open_db(const std::string& db_name) {
     if (flock(open(".", O_RDONLY | O_CLOEXEC), LOCK_EX | LOCK_NB) < 0) {
         throw InternalError("Database is being used by another server: " + db_name);
     }
+    if (disk_manager_->is_file(DiskManager::UNCLEAN_MARKER)) {
+        throw InternalError(
+            "Database was not closed cleanly and its data may be inconsistent. To open it anyway, delete " + db_name +
+            "/" + DiskManager::UNCLEAN_MARKER);
+    }
     std::ifstream ifs(DB_META_NAME);
     if (!(ifs >> db_)) {
         throw InternalError("Database is corrupted: cannot read " + DB_META_NAME);
     }
     for (auto& [tab_name, tab] : db_.tabs) {
-        fhs_.emplace(tab_name, rm_manager_->open_file(tab_name));
+        auto it = fhs_.emplace(tab_name, rm_manager_->open_file(tab_name)).first;
+        rm_manager_->check_file(it->second.get());
         for (auto& index : tab.indexes) {
-            get_index_handle(tab_name, index);
+            ix_manager_->check_index(get_index_handle(tab_name, index));
         }
     }
 }
@@ -105,8 +112,21 @@ void SmManager::close_db() {
     for (auto& entry : ihs_) {
         save(entry.first, [&] { ix_manager_->close_index(entry.second.get()); });
     }
+    if (incomplete_rollback_) {
+        failed += "\n  some transactions were not rolled back completely";
+    }
     if (!failed.empty()) {
         throw InternalError("Failed to save the database:" + failed);
+    }
+    disk_manager_->clear_unclean();
+}
+
+void SmManager::report_incomplete_rollback() {
+    incomplete_rollback_ = true;
+    try {
+        disk_manager_->mark_unclean();
+    } catch (RMDBError& e) {
+        std::cerr << e.what() << std::endl;  // 关闭数据库时仍然会报告错误
     }
 }
 

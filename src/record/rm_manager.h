@@ -66,15 +66,21 @@ class RmManager {
         int fd = disk_manager_->open_file(filename);
         return std::make_unique<RmFileHandle>(disk_manager_, buffer_pool_manager_, fd);
     }
+
+    /* 检查数据文件是否完整，被截断时抛出异常 */
+    void check_file(const RmFileHandle* file_handle) {
+        disk_manager_->check_file_size(file_handle->fd_, file_handle->file_hdr_.num_pages);
+    }
+
     /**
      * @description: 关闭表的数据文件
      * @param {RmFileHandle*} file_handle 要关闭文件的句柄
      */
     void close_file(const RmFileHandle* file_handle) {
+        // 缓冲区的所有页刷到磁盘，注意这句话必须写在close_file前面。最后写文件头，它记录的页面因此一定已经写入
+        buffer_pool_manager_->flush_all_pages(file_handle->fd_);
         disk_manager_->write_page(file_handle->fd_, RM_FILE_HDR_PAGE, (char*)&file_handle->file_hdr_,
                                   sizeof(file_handle->file_hdr_));
-        // 缓冲区的所有页刷到磁盘，注意这句话必须写在close_file前面
-        buffer_pool_manager_->flush_all_pages(file_handle->fd_);
         buffer_pool_manager_->drop_all_pages(file_handle->fd_);
         disk_manager_->close_file(file_handle->fd_);
     }

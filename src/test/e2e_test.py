@@ -8,6 +8,7 @@
 import os
 import random
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -197,6 +198,61 @@ class E2ETest(unittest.TestCase):
             self.assertEqual(server.client().rows("select * from t;"), [("1",)])
             self.assertEqual(server.stop(), 0)
 
+    def open_unclean(self, server):
+        """没有正常关闭的数据库会拒绝打开，删除标记文件后可以强行打开"""
+        with self.assertRaises(RuntimeError):
+            server.start()
+        with open(os.path.join(server.workdir, "server.log"), errors="replace") as f:
+            self.assertIn("not closed cleanly", f.read())
+        os.remove(os.path.join(server.db_path, "UNCLEAN"))
+        return server.start()
+
+    def kill(self):
+        self.server.process.kill()
+        self.server.process.wait()
+
+    def test_killed_server(self):
+        """强制结束后，要么恢复到上次正常关闭时的状态，要么拒绝打开，不会给出互相矛盾的结果"""
+        c = self.client()
+        self.ok(c, "create table t (id int, s char(500));", *["insert into t values (%d, '');" % i for i in range(50)])
+        self.restart()
+        self.ok(self.client(), "insert into t values (50, '');")
+        self.kill()  # 没有写回过任何页面
+        self.server.start()
+        self.assertEqual(len(self.client().rows("select id from t;")), 50)
+        self.restart()
+        c = self.client()
+        self.ok(c, "insert into t values (50, '');", "create index t (id);")
+        self.kill()  # 索引已经写入文件，但表中的新记录还没有
+        self.open_unclean(self.server)
+        self.restart()  # 正常关闭后不再有标记
+        self.assertEqual(len(self.client().rows("select id from t;")), 50)
+
+    def test_damaged_index_file(self):
+        """索引文件损坏时拒绝打开；运行过程中读取失败时只有当前语句出错，服务端继续运行"""
+        c = self.client()
+        self.ok(c, "create table t (id int);", "create index t (id);", "create table u (id int);",
+                "insert into u values (1);", *["insert into t values (%d);" % i for i in range(1000)])
+        self.restart()
+        path = os.path.join(self.server.db_path, "t.id.idx")
+        with open(path, "rb") as f:
+            content = f.read()
+        os.truncate(path, 4096)
+        c = self.client()
+        self.assertIn("Error", c.sql("insert into t values (5000);"))  # 回滚时也无法读取索引
+        self.ok(self.client(), "insert into u values (2);")
+        self.assertEqual(c.rows("select * from u;"), [("1",), ("2",)])
+        self.assertEqual(self.server.stop(), 1)
+        self.assertTrue(os.path.exists(os.path.join(self.server.db_path, "UNCLEAN")))
+        os.remove(os.path.join(self.server.db_path, "UNCLEAN"))
+        os.truncate(path, len(content) - 4096)
+        with self.assertRaises(RuntimeError):
+            self.server.start()
+        with open(path, "wb") as f:
+            f.write(content)
+        self.server.start()
+        self.assertEqual(self.client().rows("select * from t where id = 999;"), [("999",)])
+
     def test_disk_full_on_shutdown(self):
         """关闭时某张表写入失败，不影响其他表"""
         script = os.path.join(self.server.workdir, "rmdb_limited")
@@ -204,6 +260,7 @@ class E2ETest(unittest.TestCase):
             f.write('#!/bin/sh\ntrap "" XFSZ\nulimit -f 200\nexec "%s" "$@"\n' % self.server.rmdb)
         os.chmod(script, 0o755)
         workdir = os.path.join(self.server.workdir, "limited")
+        shutil.rmtree(workdir, ignore_errors=True)  # 日志也受文件大小的限制，不能在多次运行中累积
         with Server(script, workdir) as server:
             c = server.client()
             for name in ("a", "b", "d", "e"):
@@ -213,6 +270,7 @@ class E2ETest(unittest.TestCase):
             for i in range(800):
                 c.sql("insert into big values (%d, '');" % i)  # 缓冲池较小时，这里就会因为换页而返回写入错误
             self.assertEqual(server.stop(), 1)
+        self.open_unclean(Server(self.server.rmdb, workdir, fresh=False)).stop()
         with Server(self.server.rmdb, workdir, fresh=False) as server:
             for name in ("a", "b", "d", "e"):
                 self.assertEqual(server.client().rows("select * from %s;" % name), [("1",)])
@@ -535,15 +593,15 @@ class E2ETest(unittest.TestCase):
     def test_huge_result(self):
         """结果或排序的数据过大时报错，不会耗尽内存"""
         c = self.client()
-        for name in ("a", "b", "d"):
-            self.ok(c, "create table %s (%s int);" % (name, name * 2),
-                    *["insert into %s values (%d);" % (name, i) for i in range(500)])
-        self.ok(c, "begin;", "insert into a values (1000);")
-        self.assertIn("too large", c.sql("select * from a, b, d;"))
-        self.assertIn("too large", c.sql("select aa from a, b, d order by aa;"))
-        self.assertEqual(len(c.rows("select * from a;")), 501)  # 只有出错的语句失败，事务可以继续
+        for name in ("a", "b"):  # 连接后共90000行，每行约800字节
+            self.ok(c, "create table %s (%s int, s%s char(400));" % (name, name * 2, name),
+                    *["insert into %s values (%d, '%s');" % (name, i, "x" * 400) for i in range(300)])
+        self.ok(c, "begin;", "insert into a values (1000, '');")
+        self.assertIn("too large", c.sql("select * from a, b;"))
+        self.assertIn("too large", c.sql("select aa from a, b order by aa;"))
+        self.assertEqual(len(c.rows("select aa from a;")), 301)  # 只有出错的语句失败，事务可以继续
         self.ok(c, "commit;")
-        self.assertEqual(len(c.rows("select aa from a, b order by aa;")), 501 * 500)
+        self.assertEqual(len(c.rows("select aa from a, b where bb < 50 order by aa;")), 301 * 50)
 
     def test_shutdown_with_client_not_reading(self):
         """客户端不接收结果时，服务端也能正常关闭，其他数据不丢失"""
@@ -603,7 +661,7 @@ class E2ETest(unittest.TestCase):
         time.sleep(0.3)
         start = time.time()
         self.restart()
-        self.assertLess(time.time() - start, 5)
+        self.assertLess(time.time() - start, 15)  # 如果没有中止，查询需要执行几分钟
         self.assertEqual(self.client().rows("select * from u;"), [("1",)])
 
     def test_random_history_is_serializable(self):

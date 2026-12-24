@@ -10,6 +10,8 @@ See the Mulan PSL v2 for more details. */
 
 #include "transaction_manager.h"
 
+#include <iostream>
+
 /**
  * @description: 提交事务。写操作在执行时已经直接作用于缓冲池中的页面，只需要丢弃回滚信息并释放锁
  */
@@ -37,7 +39,13 @@ void TransactionManager::rollback_to(Transaction* txn, size_t savepoint) {
     Context context(lock_manager_, this, txn);
     auto& write_set = txn->get_write_set();
     while (write_set.size() > savepoint) {
-        undo_write(write_set.back(), &context);
+        try {
+            undo_write(write_set.back(), &context);
+        } catch (std::exception& e) {
+            // 通常是磁盘读写错误。继续撤销其余的写操作并释放锁，不影响其他连接
+            std::cerr << "Failed to roll back a write: " + std::string(e.what()) + "\n";
+            sm_manager_->report_incomplete_rollback();
+        }
         write_set.pop_back();
     }
 }

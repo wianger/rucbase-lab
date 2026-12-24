@@ -181,3 +181,33 @@ std::string DiskManager::get_file_name(int fd) {
     }
     return it->second;
 }
+
+void DiskManager::check_file_size(int fd, int num_pages) {
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        throw UnixError();
+    }
+    // 第0页是文件头，可能不足一个页面，读取文件头时已经检查
+    if (num_pages > 1 && st.st_size < static_cast<off_t>(num_pages) * PAGE_SIZE) {
+        throw InternalError("File is corrupted: " + get_file_name(fd));
+    }
+}
+
+void DiskManager::mark_unclean() {
+    if (unclean_) {
+        return;
+    }
+    const int fd = open(UNCLEAN_MARKER, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        throw UnixError();
+    }
+    close(fd);
+    unclean_ = true;
+}
+
+void DiskManager::clear_unclean() {
+    if (unlink(UNCLEAN_MARKER) < 0 && errno != ENOENT) {
+        throw UnixError();
+    }
+    unclean_ = false;
+}

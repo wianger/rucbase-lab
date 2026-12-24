@@ -83,11 +83,14 @@ class IxManager {
         return std::make_unique<IxIndexHandle>(disk_manager_, buffer_pool_manager_, fd);
     }
 
+    /* 检查索引文件是否完整，被截断时抛出异常 */
+    void check_index(const IxIndexHandle* ih) { disk_manager_->check_file_size(ih->fd_, ih->file_hdr_->num_pages_); }
+
     void close_index(const IxIndexHandle* ih) {
         const std::vector<char> data = ih->file_hdr_->serialize();
-        disk_manager_->write_page(ih->fd_, IX_FILE_HDR_PAGE, data.data(), static_cast<int>(data.size()));
-        // 缓冲区的所有页刷到磁盘，注意这句话必须写在close_file前面
+        // 缓冲区的所有页刷到磁盘，注意这句话必须写在close_file前面。最后写文件头，它记录的页面因此一定已经写入
         buffer_pool_manager_->flush_all_pages(ih->fd_);
+        disk_manager_->write_page(ih->fd_, IX_FILE_HDR_PAGE, data.data(), static_cast<int>(data.size()));
         buffer_pool_manager_->drop_all_pages(ih->fd_);
         disk_manager_->close_file(ih->fd_);
     }
