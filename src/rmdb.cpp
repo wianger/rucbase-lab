@@ -54,6 +54,12 @@ struct Connection {
     explicit Connection(int fd_) : fd(fd_) {}
 };
 
+/* 一个连接的事务状态 */
+struct Session {
+    std::unique_ptr<Transaction> txn;  // 正在执行的事务，没有事务时为空
+    bool aborted = false;              // 显式事务已经因为锁冲突回滚，但客户端还没有结束它
+};
+
 bool is_ddl(const Statement& stmt) {
     return std::holds_alternative<CreateTable>(stmt) || std::holds_alternative<DropTable>(stmt) ||
            std::holds_alternative<CreateIndex>(stmt) || std::holds_alternative<DropIndex>(stmt);
@@ -72,10 +78,10 @@ void report_failure(const std::string& message, const std::string& record, Conte
 /**
  * @description: 执行一条SQL语句
  * @param {string&} sql SQL语句
- * @param {unique_ptr<Transaction>*} txn 当前连接正在执行的事务，没有事务时为空
+ * @param {Session&} session 当前连接的事务状态
  * @return {string} 返回给客户端的结果
  */
-std::string execute_sql(const std::string& sql, std::unique_ptr<Transaction>* txn) {
+std::string execute_sql(const std::string& sql, Session& session) {
     Context context(&lock_manager, &txn_manager, nullptr);
 
     Statement stmt;
@@ -83,6 +89,16 @@ std::string execute_sql(const std::string& sql, std::unique_ptr<Transaction>* tx
         stmt = parse_sql(sql);
     } catch (RMDBError& e) {
         report_failure("Error: " + std::string(e.what()) + "\n", "failure\n", &context);
+        return std::move(context.result_);
+    }
+
+    if (session.aborted) {
+        // 拒绝事务中剩余的语句，否则它们会各自作为单条语句的事务提交
+        if (std::holds_alternative<TxnCommit>(stmt) || std::holds_alternative<TxnAbort>(stmt)) {
+            session.aborted = false;
+        } else {
+            report_failure("abort\n", "abort\n", &context);
+        }
         return std::move(context.result_);
     }
 
@@ -94,10 +110,10 @@ std::string execute_sql(const std::string& sql, std::unique_ptr<Transaction>* tx
         shared_latch.lock();
     }
 
-    if (*txn == nullptr) {
-        *txn = txn_manager.begin();
+    if (session.txn == nullptr) {
+        session.txn = txn_manager.begin();
     }
-    context.txn_ = txn->get();
+    context.txn_ = session.txn.get();
     const size_t savepoint = context.txn_->get_write_set().size();
     try {
         execute_statement(&sm_manager, stmt, &context);
@@ -107,6 +123,7 @@ std::string execute_sql(const std::string& sql, std::unique_ptr<Transaction>* tx
         }
     } catch (TransactionAbortException& e) {
         std::cout << "Transaction " + std::to_string(context.txn_->get_transaction_id()) + ": " + e.what() + "\n";
+        session.aborted = context.txn_->get_txn_mode();
         txn_manager.abort(context.txn_);
         report_failure("abort\n", "abort\n", &context);
     } catch (std::exception& e) {  // 除了RMDBError，还包括内存不足等标准库的异常
@@ -119,7 +136,7 @@ std::string execute_sql(const std::string& sql, std::unique_ptr<Transaction>* tx
         report_failure("Error: " + std::string(e.what()) + "\n", "failure\n", &context);
     }
     if (context.txn_->is_finished()) {
-        txn->reset();
+        session.txn.reset();
     }
     return std::move(context.result_);
 }
@@ -174,7 +191,7 @@ bool send_response(int fd, const char* data, size_t len) {
 
 void client_handler(Connection* connection) {
     const int fd = connection->fd;
-    std::unique_ptr<Transaction> txn;
+    Session session;
     std::string pending;
 
     std::cout << "establish client connection, sockfd: " + std::to_string(fd) + "\n";
@@ -186,16 +203,16 @@ void client_handler(Connection* connection) {
         }
         std::cout << "Read from client " + std::to_string(fd) + ": " + *request + "\n";
 
-        const std::string response = execute_sql(*request, &txn);
+        const std::string response = execute_sql(*request, session);
         if (!send_response(fd, response.c_str(), response.size() + 1)) {  // 以'\0'结尾
             break;
         }
     }
 
     // 客户端在事务中途断开连接，回滚事务并释放锁
-    if (txn != nullptr) {
+    if (session.txn != nullptr) {
         std::shared_lock latch{schema_latch};
-        txn_manager.abort(txn.get());
+        txn_manager.abort(session.txn.get());
     }
     std::cout << "Terminating current client_connection..." << std::endl;
     connection->finished = true;  // socket由主线程在回收线程之后关闭，避免fd被提前复用
@@ -230,7 +247,7 @@ void start_server(int port, int signal_fd) {
 
     struct sockaddr_in s_addr_in{};
     s_addr_in.sin_family = AF_INET;
-    s_addr_in.sin_addr.s_addr = htonl(INADDR_ANY);
+    s_addr_in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 没有身份验证，因此只接受本机的连接
     s_addr_in.sin_port = htons(port);
     if (bind(sockfd_server, (struct sockaddr*)(&s_addr_in), sizeof(s_addr_in)) == -1) {
         throw UnixError();  // 端口已被占用等

@@ -8,6 +8,13 @@ import subprocess
 import time
 
 
+def parse_rows(reply):
+    """解析select语句的响应，返回去掉表头后的结果"""
+    assert "Total record(s)" in reply, reply
+    lines = [line for line in reply.splitlines() if line.startswith("|")]
+    return [tuple(cell.strip() for cell in line.strip("|").split("|")) for line in lines[1:]]
+
+
 class Client:
     def __init__(self, port):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
@@ -32,10 +39,7 @@ class Client:
 
     def rows(self, text):
         """执行select语句，返回去掉表头后的结果"""
-        reply = self.sql(text)
-        assert "Total record(s)" in reply, (text, reply)
-        lines = [line for line in reply.splitlines() if line.startswith("|")]
-        return [tuple(cell.strip() for cell in line.strip("|").split("|")) for line in lines[1:]]
+        return parse_rows(self.sql(text))
 
     def close(self):
         self.sock.close()

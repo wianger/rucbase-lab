@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Debug
+          - name: Release
+            build_type: Release
+          - name: ASan + UBSan
+            flags: -fsanitize=address,undefined -fno-sanitize-recover=all
+          - name: TSan
+            flags: -fsanitize=thread -O1
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y flex bison libreadline-dev
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type || 'Debug' }} -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+          cmake --build build -j"$(nproc)"
+          cmake -S rucbase_client -B build/client
+          cmake --build build/client
+      # 官方单元测试自身有内存泄漏，因此只在运行它们时关闭泄漏检测
+      # TSan与较大的地址随机化范围不兼容，用setarch -R关闭随机化
+      - name: Unit tests
+        run: ASAN_OPTIONS=detect_leaks=0 setarch -R ctest --test-dir build -E "sql_test|e2e_test" -j"$(nproc)" --output-on-failure
+      - name: SQL and end-to-end tests
+        run: setarch -R ctest --test-dir build -R "sql_test|e2e_test" --output-on-failure
+      - name: Upload server logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: server-logs-${{ strategy.job-index }}
+          path: build/**/server.log

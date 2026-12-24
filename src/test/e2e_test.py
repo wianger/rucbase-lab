@@ -13,7 +13,7 @@ import threading
 import time
 import unittest
 
-from rmdb_server import Server
+from rmdb_server import Server, parse_rows
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, "../../build")
@@ -230,6 +230,20 @@ class E2ETest(unittest.TestCase):
         self.assertIn("Error", c.sql("create index t (id);"))
         self.ok(c, "abort;")
         self.assertEqual(c.rows("select * from t where id = 1;"), [("1",), ("1",)])
+
+    def test_aborted_transaction_rejects_statements(self):
+        """事务因锁冲突回滚后，剩余的语句不能被单独提交"""
+        a, b = self.client(), self.client()
+        for end in ("commit;", "rollback;"):
+            self.ok(a, "create table t (id int);", "begin;", "insert into t values (1);")
+            self.ok(b, "begin;")
+            self.assertEqual(b.sql("select * from t;"), "abort\n")
+            self.ok(a, "commit;")
+            for sql in ("insert into t values (2);", "begin;", "drop table t;"):
+                self.assertEqual(b.sql(sql), "abort\n", sql)
+            self.ok(b, end, "insert into t values (3);")
+            self.assertEqual(a.rows("select * from t;"), [("1",), ("3",)])
+            self.ok(a, "drop table t;")
 
     def test_disconnect_rolls_back(self):
         a, b = self.client(), self.client()
@@ -454,6 +468,89 @@ class E2ETest(unittest.TestCase):
         c.sql("create index t (id);")
         self.assertEqual(sorted(c.rows("select * from t;")), sorted(c.rows("select * from t where id >= 0;")))
 
+    def test_random_history_is_serializable(self):
+        """
+        多个连接随机交错地执行事务，然后按提交顺序在SQLite上依次执行已提交的事务，每条语句的结果都必须相同。
+        锁冲突不会等待，因此可以用一个线程控制所有连接，提交顺序是确定的
+        """
+        for seed in range(25):
+            with self.subTest(seed=seed), sqlite3.connect(":memory:", isolation_level=None) as model:
+                for sql, reply in self.random_history(random.Random(seed)):
+                    try:
+                        rows = [tuple(map(str, row)) for row in model.execute(sql)]
+                        self.assertNotIn("Error", reply, sql)
+                    except sqlite3.Error:
+                        self.assertIn("Error", reply, sql)
+                        continue
+                    if sql.startswith("select"):
+                        self.assertEqual(sorted(parse_rows(reply)), sorted(rows), sql)
+
+    def random_history(self, rng):
+        """返回已提交的语句及其响应，按事务的提交顺序排列"""
+        self.restart()
+        clients = [self.client() for _ in range(4)]
+        for name in ("t", "u"):
+            clients[0].sql("drop table %s;" % name)
+        history = [(sql, clients[0].sql(sql)) for sql in ("create table t (k int, v int);",
+                                                          "create table u (k int, w int);")]
+        indexes = set()
+
+        def value():
+            return rng.randrange(8)
+
+        def where(names, conds=()):
+            conds = list(conds)
+            for _ in range(rng.choice([0, 1, 1, 1, 2])):
+                name = rng.choice(names)
+                conds.append("%s.%s %s %d" % (name, rng.choice(["k", "v" if name == "t" else "w"]),
+                                              rng.choice(["=", "=", "=", "<", ">", "<=", ">=", "<>"]), value()))
+            return " where " + " and ".join(conds) if conds else ""
+
+        def statement():
+            name, col = rng.choice([("t", "v"), ("u", "w")])
+            return rng.choices(["insert into %s values (%d, %d);" % (name, value(), value()),
+                                "delete from %s%s;" % (name, where([name], ["%s.k = %d" % (name, value())])),
+                                "update %s set %s = %d%s;" % (name, rng.choice(["k", col]), value(), where([name])),
+                                "select * from t, u%s;" % where(["t", "u"], ["t.k = u.k"]),
+                                "select * from %s%s;" % (name, where([name]))], [33, 8, 20, 10, 29])[0]
+
+        txns = [None] * len(clients)  # 每个连接的显式事务中已经执行的语句
+        for _ in range(250):
+            i = rng.randrange(len(clients))
+            client, action = clients[i], rng.random()
+            if txns[i] is not None and action < 0.2:
+                end = rng.choice(["commit;", "commit;", "rollback;"])
+                self.ok(client, end)
+                history += txns[i] if end == "commit;" else []
+                txns[i] = None
+            elif txns[i] is None and action < 0.7:
+                self.ok(client, "begin;")
+                txns[i] = []
+            elif txns[i] is None and action < 0.75:
+                name, cols = rng.choice([("t", "k"), ("t", "v, k"), ("u", "k"), ("u", "w")])
+                index = '"%s %s"' % (name, cols)
+                create = index not in indexes
+                reply = client.sql("%s index %s (%s);" % ("create" if create else "drop", name, cols))
+                if reply != "abort\n":
+                    history.append(("create unique index %s on %s (%s)" % (index, name, cols) if create else
+                                    "drop index " + index, reply))
+                if reply == "":
+                    indexes ^= {index}
+            else:
+                sql = statement()
+                reply = client.sql(sql)
+                if reply == "abort\n":
+                    if txns[i] is not None:
+                        self.ok(client, "rollback;")
+                        txns[i] = None
+                else:
+                    (history if txns[i] is None else txns[i]).append((sql, reply))
+        for client, txn in zip(clients, txns):
+            if txn is not None:
+                self.ok(client, "rollback;")
+        return history + [(sql, clients[0].sql(sql)) for sql in ("select * from t;", "select * from t where k >= 0;",
+                                                                "select * from u;", "select * from u where k >= 0;")]
+
     def test_concurrent_consistency(self):
         """
         并发执行转账、插入删除、扫描：
@@ -474,6 +571,7 @@ class E2ETest(unittest.TestCase):
             def execute(sql):
                 reply = client.sql(sql)
                 if reply == "abort\n":
+                    client.sql("rollback;")
                     raise InterruptedError
                 assert "Error" not in reply, (sql, reply)
                 return reply
