@@ -35,6 +35,8 @@ static constexpr int LISTEN_BACKLOG = 8;
 static constexpr size_t MAX_REQUEST_LENGTH = 1 << 20;
 // DDL等待其他语句完成的最长时间。等待期间新的语句也需要排队，因此不能无限等待一条很慢的查询
 static constexpr std::chrono::seconds DDL_WAIT_TIMEOUT{3};
+// 关闭服务端时，等待各个连接发送完响应的最长时间
+static constexpr std::chrono::seconds SHUTDOWN_TIMEOUT{3};
 
 // 全局的管理器对象
 static DiskManager disk_manager;
@@ -311,6 +313,16 @@ void start_server(int port, int signal_fd) {
     close(sockfd_server);
     for (auto& connection : connections) {
         shutdown(connection.fd, SHUT_RD);
+    }
+    // 客户端不接收结果时，发送响应的线程会一直阻塞，超时后断开这些连接
+    const auto deadline = std::chrono::steady_clock::now() + SHUTDOWN_TIMEOUT;
+    for (auto& connection : connections) {
+        while (!connection.finished && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!connection.finished) {
+            shutdown(connection.fd, SHUT_RDWR);
+        }
     }
     for (auto& connection : connections) {
         connection.worker.join();

@@ -32,6 +32,15 @@ struct Context {
     std::string result_;  // 返回给客户端的结果
     int client_fd_ = -1;  // 客户端的socket，不是由客户端发起时为-1
 
+    /* 一条语句的查询结果或排序数据超过该大小时报错，避免一条查询耗尽内存，使服务端被操作系统终止 */
+    static constexpr size_t MAX_QUERY_MEMORY = 64 << 20;
+
+    static void check_memory(size_t bytes) {
+        if (bytes > MAX_QUERY_MEMORY) {
+            throw InternalError("Query result is too large, please add more conditions");
+        }
+    }
+
     /**
      * @brief 客户端已经断开连接，或服务端正在关闭（此时会关闭socket的读取端）时，中止正在执行的语句
      * 扫描和连接每处理一行都会调用，每隔CANCEL_CHECK_INTERVAL次才真正检查一次

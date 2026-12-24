@@ -77,6 +77,7 @@ void print_result(AbstractExecutor& plan, Context* context) {
         printer.print_record(row);
         output += output_line(row);
         num_rec++;
+        Context::check_memory(context->result_.size());
     }
     std::ofstream("output.txt", std::ios::app) << output;
     printer.print_separator();

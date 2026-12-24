@@ -7,7 +7,9 @@
 """
 import os
 import random
+import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -529,6 +531,55 @@ class E2ETest(unittest.TestCase):
             stop.set()
             for t in threads:
                 t.join()
+
+    def test_huge_result(self):
+        """结果或排序的数据过大时报错，不会耗尽内存"""
+        c = self.client()
+        for name in ("a", "b", "d"):
+            self.ok(c, "create table %s (%s int);" % (name, name * 2),
+                    *["insert into %s values (%d);" % (name, i) for i in range(500)])
+        self.ok(c, "begin;", "insert into a values (1000);")
+        self.assertIn("too large", c.sql("select * from a, b, d;"))
+        self.assertIn("too large", c.sql("select aa from a, b, d order by aa;"))
+        self.assertEqual(len(c.rows("select * from a;")), 501)  # 只有出错的语句失败，事务可以继续
+        self.ok(c, "commit;")
+        self.assertEqual(len(c.rows("select aa from a, b order by aa;")), 501 * 500)
+
+    def test_shutdown_with_client_not_reading(self):
+        """客户端不接收结果时，服务端也能正常关闭，其他数据不丢失"""
+        c = self.client()
+        self.ok(c, "create table t (id int, s char(500));", "create table u (k int);", "insert into u values (1);",
+                *["insert into t values (%d, 'x');" % i for i in range(300)])
+        self.client().send_raw(b"select * from t, u;\0" * 200)
+        self.client().send_raw(b"select a from t;\0")
+        time.sleep(0.5)
+        start = time.time()
+        self.restart()
+        self.assertLess(time.time() - start, 10)
+        self.assertEqual(len(self.client().rows("select id from t;")), 300)
+
+    def test_command_line_client(self):
+        """客户端程序：语句的切分、注释、命令，以及使用文档中的示例"""
+        program = os.path.join(BUILD, "client/rucbase_client")
+        if not os.path.exists(program):
+            self.skipTest("rucbase_client is not built in build/client")
+
+        def run(text):
+            result = subprocess.run([program, "-p", str(self.server.port)], input=text, stdout=subprocess.PIPE,
+                                    text=True, timeout=30)
+            self.assertEqual(result.returncode, 0)
+            self.assertNotIn("Error", result.stdout)
+            return result.stdout
+
+        run("create table t (s char(9)); insert into t values ('a;b'); -- note; x\n"
+            "/* a;\n b */ insert into\n t values ('--c');;\n -- '\ninsert into t values ('/*');")
+        self.assertEqual(self.client().rows("select * from t;"), [("a;b",), ("--c",), ("/*",)])
+        self.assertIn("Supported SQL syntax", run("HELP\n"))
+        self.assertNotIn("Tables", run("Quit;\nshow tables;\n").split("Bye.")[1])
+        self.assertNotIn("Total record", run("exit\nselect * from t;\n"))
+        with open(os.path.join(HERE, "../../docs/Rucbase使用文档.md"), encoding="utf-8") as f:
+            demo = re.search(r"```sql\n(.*?)```", f.read(), re.S).group(1)
+        self.assertIn("Calculus", run(demo))
 
     def test_runaway_query(self):
         """很慢的查询不会阻塞其他语句和DDL，客户端断开连接或服务端关闭时会中止"""

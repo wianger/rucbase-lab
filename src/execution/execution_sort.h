@@ -21,6 +21,7 @@ class SortExecutor : public AbstractExecutor {
     bool is_desc_;
     std::vector<std::unique_ptr<RmRecord>> tuples_;  // 物化的子节点输出，已经排序
     size_t pos_ = 0;
+    static constexpr size_t TUPLE_OVERHEAD = 64;  // 估计每个元组的指针、RmRecord和内存分配的额外开销
 
    public:
     SortExecutor(std::unique_ptr<AbstractExecutor> prev, const TabCol& sort_col, bool is_desc)
@@ -29,6 +30,7 @@ class SortExecutor : public AbstractExecutor {
     void beginTuple() override {
         for (prev_->beginTuple(); !prev_->is_end(); prev_->nextTuple()) {
             tuples_.push_back(prev_->Next());
+            Context::check_memory(tuples_.size() * (tupleLen() + TUPLE_OVERHEAD));
         }
         std::stable_sort(tuples_.begin(), tuples_.end(), [this](const auto& a, const auto& b) {
             int cmp = ix_compare(a->data + sort_col_.offset, b->data + sort_col_.offset, sort_col_.type, sort_col_.len);

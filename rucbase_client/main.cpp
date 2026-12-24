@@ -1,14 +1,17 @@
 #include <netdb.h>
 #include <readline/history.h>
 #include <readline/readline.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 /* 连接服务端，失败时返回-1 */
 int connect_server(const char* host, const char* port) {
@@ -51,6 +54,46 @@ bool execute(int fd, const std::string& sql) {
     }
 }
 
+/**
+ * 从input中取出所有以分号结束的语句，未结束的部分留在input中。字符串和注释中的分号不是语句的结尾，规则与lex.l一致。
+ * 只有空白和注释的语句会被忽略
+ */
+std::vector<std::string> take_statements(std::string* input) {
+    std::vector<std::string> statements;
+    const std::string& s = *input;
+    size_t begin = 0;
+    bool has_content = false, unclosed = false;
+    for (size_t i = 0; i < s.size(); i++) {
+        const bool line_comment = s.compare(i, 2, "--") == 0, block_comment = s.compare(i, 2, "/*") == 0;
+        if (s[i] == ';') {
+            if (has_content) statements.push_back(s.substr(begin, i + 1 - begin));
+            begin = i + 1;
+            has_content = false;
+        } else if (line_comment || block_comment || s[i] == '\'') {
+            const char* terminator = line_comment ? "\n" : block_comment ? "*/" : "'";
+            const size_t end = s.find(terminator, i + (s[i] == '\'' ? 1 : 2));
+            has_content |= s[i] == '\'';
+            if (end == std::string::npos) {
+                unclosed = !line_comment;
+                break;
+            }
+            i = end + strlen(terminator) - 1;
+        } else if (!isspace(static_cast<unsigned char>(s[i]))) {
+            has_content = true;
+        }
+    }
+    *input = has_content || unclosed ? s.substr(begin) : "";
+    return statements;
+}
+
+/* 语句是否只有一个单词word，不区分大小写，忽略首尾的空白和分号 */
+bool is_word(const std::string& statement, const char* word) {
+    const size_t begin = statement.find_first_not_of(" \t\r\n");
+    const size_t end = statement.find_last_not_of(" \t\r\n;");
+    return begin != std::string::npos && end != std::string::npos && begin <= end &&
+           strcasecmp(statement.substr(begin, end + 1 - begin).c_str(), word) == 0;
+}
+
 int main(int argc, char* argv[]) {
     const char *host = "127.0.0.1", *port = "8765";
     for (int opt; (opt = getopt(argc, argv, "h:p:")) != -1;) {
@@ -67,26 +110,28 @@ int main(int argc, char* argv[]) {
     if (fd < 0) {
         return 1;
     }
-    std::string command;  // 语句可以跨越多行，以分号结束
-    while (char* line = readline(command.empty() ? "Rucbase> " : "      -> ")) {
-        command += line;
+    std::string input;  // 尚未结束的语句，可以跨越多行
+    bool finished = false;
+    while (!finished) {
+        char* line = readline(input.empty() ? "Rucbase> " : "      -> ");
+        if (line == nullptr) break;
+        if (*line != '\0') add_history(line);
+        input += line;
         free(line);
-        const size_t last = command.find_last_not_of(" \t\n");
-        if (last == std::string::npos) {
-            command.clear();
-            continue;
+        if (is_word(input, "exit") || is_word(input, "quit") || is_word(input, "help")) {
+            input += ';';  // 这几个命令可以省略分号
         }
-        if (command == "exit" || command == "exit;") break;
-        if (command[last] != ';') {
-            command += '\n';
-            continue;
+        input += '\n';
+        for (auto& statement : take_statements(&input)) {
+            if (is_word(statement, "exit") || is_word(statement, "quit")) {
+                finished = true;
+                break;
+            }
+            if (!execute(fd, statement)) {
+                close(fd);
+                return 1;
+            }
         }
-        add_history(command.c_str());
-        if (!execute(fd, command)) {
-            close(fd);
-            return 1;
-        }
-        command.clear();
     }
     close(fd);
     printf("Bye.\n");
