@@ -624,7 +624,7 @@ class E2ETest(unittest.TestCase):
 
         def run(text):
             result = subprocess.run([program, "-p", str(self.server.port)], input=text, stdout=subprocess.PIPE,
-                                    text=True, timeout=30)
+                                    encoding="utf-8", env={**os.environ, "LC_ALL": "C"}, timeout=30)
             self.assertEqual(result.returncode, 0)
             self.assertNotIn("Error", result.stdout)
             return result.stdout
@@ -632,6 +632,8 @@ class E2ETest(unittest.TestCase):
         run("create table t (s char(9)); insert into t values ('a;b'); -- note; x\n"
             "/* a;\n b */ insert into\n t values ('--c');;\n -- '\ninsert into t values ('/*');")
         self.assertEqual(self.client().rows("select * from t;"), [("a;b",), ("--c",), ("/*",)])
+        run("insert into t values ('中文');")  # 不受语言环境的影响
+        self.assertEqual(self.client().rows("select * from t where s = '中文';"), [("中文",)])
         self.assertIn("Supported SQL syntax", run("HELP\n"))
         self.assertNotIn("Tables", run("Quit;\nshow tables;\n").split("Bye.")[1])
         self.assertNotIn("Total record", run("exit\nselect * from t;\n"))

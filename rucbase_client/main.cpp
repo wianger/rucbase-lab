@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -94,6 +95,19 @@ bool is_word(const std::string& statement, const char* word) {
            strcasecmp(statement.substr(begin, end + 1 - begin).c_str(), word) == 0;
 }
 
+/* 读取一行输入，到达末尾时返回false。只在终端中使用readline：它会按语言环境解释输入，可能改变管道中的非ASCII字符 */
+bool read_line(const char* prompt, std::string* line) {
+    if (!isatty(STDIN_FILENO)) {
+        return static_cast<bool>(std::getline(std::cin, *line));
+    }
+    char* text = readline(prompt);
+    if (text == nullptr) return false;
+    if (*text != '\0') add_history(text);
+    *line = text;
+    free(text);
+    return true;
+}
+
 int main(int argc, char* argv[]) {
     const char *host = "127.0.0.1", *port = "8765";
     for (int opt; (opt = getopt(argc, argv, "h:p:")) != -1;) {
@@ -113,11 +127,9 @@ int main(int argc, char* argv[]) {
     std::string input;  // 尚未结束的语句，可以跨越多行
     bool finished = false;
     while (!finished) {
-        char* line = readline(input.empty() ? "Rucbase> " : "      -> ");
-        if (line == nullptr) break;
-        if (*line != '\0') add_history(line);
+        std::string line;
+        if (!read_line(input.empty() ? "Rucbase> " : "      -> ", &line)) break;
         input += line;
-        free(line);
         if (is_word(input, "exit") || is_word(input, "quit") || is_word(input, "help")) {
             input += ';';  // 这几个命令可以省略分号
         }
